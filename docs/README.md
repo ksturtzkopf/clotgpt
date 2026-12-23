@@ -20,7 +20,7 @@ moves a little between evaluations.
 then compares them. It needs [uv](https://docs.astral.sh/uv/), which fetches PyTorch.
 
 ```sh
-compare/run.sh               # DEVICE=mps compare/run.sh runs nanoGPT on a Mac's GPU
+eval/compare.sh               # DEVICE=mps eval/compare.sh runs nanoGPT on a Mac's GPU
 ```
 
 After 3,000 steps, in nats per character over the whole of each text:
@@ -52,8 +52,8 @@ each operation turns `dL/d(output)` into `dL/d(input)`. Attention has no backwar
 made of `block`, `matmul_t`, `scale`, `causal_softmax`, `matmul` and `tile`, and its gradient follows
 from theirs.
 
-- Each VJP is compared with central differences in `graph_tests.blood`, and the whole model's gradient
-  in `model_tests.blood`.
+- Each VJP is compared with central differences in `model/graph_tests.blood`, and the whole model's gradient
+  in `model/model_tests.blood`.
 - Against nanoGPT's own `model.py` in PyTorch 2.5.1, with the same weights and batches, all 27 gradient
   tensors agreed to a relative error of 5.3e-7 or less. After 20 AdamW steps with clipping, no weight
   differed by more than 7e-6. That script is not part of this repository.

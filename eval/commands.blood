@@ -1,0 +1,101 @@
+/// The commands that use a trained model: `clotgpt sample`, `clotgpt plot` and `clotgpt compare`.
+namespace clotgpt
+
+@derive(cli.Command)
+pub struct SampleOptions {
+    @cli.Command(help: "The trained model", default: "out/model.bin")
+    model: str
+    @cli.Command(help: "The text to continue", default: "\n")
+    start: str
+    @cli.Command(help: "How many characters to write", default: "500")
+    length: u64
+    @cli.Command(help: "Below 1 is more predictable, above 1 more surprising", default: "0.8")
+    temperature: f32
+    @cli.Command(default: "1337")
+    seed: u64
+}
+
+@derive(cli.Command)
+pub struct PlotOptions {
+    @cli.Command(help: "A finished run, which also gets the plots", default: "out")
+    out_dir: str
+    @cli.Command(help: "The line whose attention and surprise to draw", default: "To be, or not to be, that is the question")
+    line: str
+}
+
+@derive(cli.Command)
+pub struct CompareOptions {
+    @cli.Command(help: "A run trained with --keep-all")
+    blood: str
+    @cli.Command(help: "The same run by eval/nanogpt.py")
+    nanogpt: str
+    @cli.Command(help: "The text both were trained on", default: "data/shakespeare_char/input.txt")
+    data: str
+    @cli.Command(help: "Where to write the plots and words.csv", default: "docs")
+    out_dir: str
+}
+
+fn sample(o: SampleOptions) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, clotgpt.checkpoint.Bad } {
+    if o.start.is_empty() || !(o.temperature > 0.0) {
+        std.sys.Stdio.eprintln("clotgpt: --start needs some text, and --temperature must be above 0")
+        return
+    }
+    let model = clotgpt.checkpoint.decode(std.sys.Fs.read(o.model)?)?
+    let sampler = clotgpt.sampler.Sampler.new(move model, o.start, o.seed)
+    std.sys.Stdio.write_out(o.start)?
+    for _ in 0..o.length { std.sys.Stdio.write_out([sampler.next(o.temperature)])? }
+    std.sys.Stdio.write_out("\n")?
+}
+
+fn compare(o: CompareOptions) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, clotgpt.checkpoint.Bad, clotgpt.plot.Unusable } {
+    let blood = read_run(o.blood)?
+    let nanogpt = read_run(o.nanogpt)?
+    let steps = blood.milestones()
+    let corpus = clotgpt.data.Corpus.new(std.sys.Fs.read(o.data)?)
+    let text: Vec<u8> = [corpus.vocab[id.to_u64()] for id in corpus.train]
+    let table = clotgpt.words.Table.new(text)
+    for step in steps {
+        for (name, dir) in [("Blood", o.blood.clone()), ("nanoGPT", o.nanogpt.clone())] {
+            let model = clotgpt.checkpoint.decode(std.sys.Fs.read(std.path.join(dir, "model-$step.bin"))?)?
+            if model.vocab != corpus.vocab { fail clotgpt.checkpoint.Bad { why: "it was trained on another text" } }
+            let losses = clotgpt.words.score(model, corpus.train)
+            table.add(losses)
+            let val = clotgpt.words.score(model, corpus.val)
+            say("$name at step $step: ${mean(losses)} nats per character over all the training text, ${mean(val)} over all the validation text")?
+        }
+    }
+    std.sys.Fs.make_dir_all(o.out_dir)?
+    save(o.out_dir, "compare-loss.svg", clotgpt.plot.compare_loss(blood, nanogpt))?
+    save(o.out_dir, "compare-words.svg", clotgpt.plot.compare_words(table, steps))?
+    save(o.out_dir, "compare-every-word.svg", clotgpt.plot.compare_every_word(table, steps))?
+    save(o.out_dir, "words.csv", clotgpt.plot.word_csv(table, steps))?
+    save(o.out_dir, "words.md", clotgpt.plot.word_table(table, steps))?
+}
+
+priv fn read_run(dir: str) -> clotgpt.plot.Run needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, clotgpt.plot.Unusable } {
+    clotgpt.plot.Run.new(std.sys.Fs.read_text(std.path.join(dir, "loss.csv"))?, std.sys.Fs.read_text(std.path.join(dir, "eval.csv"))?)?
+}
+
+/// The mean loss of every token but the first, which has none.
+priv fn mean(losses: [f32]) -> str {
+    let total: f64 = 0.0
+    for x in losses { total += x.to_f64() }
+    std.text.fmt_f64_fixed(total / (losses.len() - 1).to_f64(), 4)
+}
+
+fn plot(o: PlotOptions) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, clotgpt.checkpoint.Bad, clotgpt.plot.Unusable } {
+    let batches = std.sys.Fs.read_text(std.path.join(o.out_dir, "loss.csv"))?
+    let evals = std.sys.Fs.read_text(std.path.join(o.out_dir, "eval.csv"))?
+    let model = clotgpt.checkpoint.decode(std.sys.Fs.read(std.path.join(o.out_dir, "model.bin"))?)?
+    let reading = clotgpt.plot.read(model, o.line)?
+    save(o.out_dir, "loss.svg", clotgpt.plot.loss(batches, evals)?)?
+    save(o.out_dir, "attention.svg", clotgpt.plot.attention(reading))?
+    save(o.out_dir, "surprise.svg", clotgpt.plot.surprise(reading))?
+}
+
+priv fn save(dir: str, name: str, content: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    std.sys.write_text(path, content)?
+    say("wrote $path")?
+}

@@ -34,22 +34,34 @@ The same 1.81M-parameter model, trained for 3,000 steps by each, in nats per cha
 | Training text | 1.353 | 1.351 |
 | Validation text | 1.569 | 1.559 |
 
-`compare/run.sh` trains both and redraws these plots. [The full comparison](docs/README.md) has the log
+`eval/compare.sh` trains both and redraws these plots. [The full comparison](docs/README.md) has the log
 perplexity of all 13,705 words in the training text.
 
 ![Log perplexity of the average word and seven others under both models as training goes on](docs/compare-words.svg)
 
 ## How it works
 
-| File | What it does |
+| Where | What it does |
 |---|---|
+| [`model/`](model) | The network and everything it is computed with |
 | `kernels.blood` | SIMD loops: matrix multiply, softmax, GELU, layer norm, AdamW |
 | `graph.blood` | Automatic differentiation: 12 operations, each with a forward pass and a hand-written VJP |
 | `model.blood` | The transformer, built from those operations |
-| `trainer.blood` | Splits each batch over threads, sums the gradients and updates the weights |
+| `checkpoint.blood` | Trained models as files |
+| [`training/`](training) | Fitting it to a text |
+| `train.blood` | The training loop |
+| `trainer.blood` | One step: splits the batch over threads, sums the gradients and updates the weights |
+| `data.blood` | Characters to tokens, and random batches |
+| [`eval/`](eval) | Using and measuring trained models |
+| `sampler.blood` | Writes text |
+| `words.blood` | The log perplexity of every word |
+| `plot.blood`, `compare_plots.blood` | The plots, as SVG |
+| `compare.sh`, `nanogpt.py` | Train nanoGPT the same way and compare |
 
 Every VJP is tested against finite differences, and the gradients match nanoGPT's in PyTorch to within
 `f32` rounding.
 
-[`nanogpt/`](nanogpt) is an unmodified copy of nanoGPT by Andrej Karpathy, under its
+## License
+
+[MIT](LICENSE). [`nanogpt/`](nanogpt) is an unmodified copy of nanoGPT by Andrej Karpathy, under its own
 [MIT license](nanogpt/LICENSE).

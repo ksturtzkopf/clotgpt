@@ -1,0 +1,106 @@
+/// The training loop behind `clotgpt train`. Option names and meanings follow nanoGPT's `train.py`, and
+/// the defaults are its README's CPU run.
+namespace clotgpt
+
+@derive(cli.Command)
+pub struct TrainOptions {
+    @cli.Command(help: "The text to learn", default: "data/shakespeare_char/input.txt")
+    data: str
+    @cli.Command(help: "Where to write model.bin, loss.csv and eval.csv", default: "out")
+    out_dir: str
+    @cli.Command(default: "4")
+    n_layer: u64
+    @cli.Command(default: "4")
+    n_head: u64
+    @cli.Command(default: "128")
+    n_embd: u64
+    @cli.Command(default: "64")
+    block_size: u64
+    @cli.Command(default: "12")
+    batch_size: u64
+    @cli.Command(help: "Sequences a worker takes at a time; must divide the batch size", default: "2")
+    share: u64
+    @cli.Command(default: "0.0")
+    dropout: f32
+    @cli.Command(default: "2000")
+    max_iters: u64
+    @cli.Command(default: "0.001")
+    learning_rate: f32
+    @cli.Command(default: "0.0001")
+    min_lr: f32
+    @cli.Command(default: "100")
+    warmup_iters: u64
+    @cli.Command(default: "0.1")
+    weight_decay: f32
+    @cli.Command(default: "0.9")
+    beta1: f32
+    @cli.Command(default: "0.99")
+    beta2: f32
+    @cli.Command(default: "1.0")
+    grad_clip: f32
+    @cli.Command(default: "250")
+    eval_interval: u64
+    @cli.Command(help: "Batches per split in each evaluation", default: "20")
+    eval_iters: u64
+    @cli.Command(default: "10")
+    log_interval: u64
+    @cli.Command(help: "Also keep the weights from every evaluation, as model-STEP.bin")
+    keep_all: bool
+    @cli.Command(default: "1337")
+    seed: u64
+}
+
+fn train(o: TrainOptions) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let corpus = clotgpt.data.Corpus.new(std.sys.Fs.read(o.data)?)
+    std.sys.Fs.make_dir_all(o.out_dir)?
+    let config = clotgpt.model.Config {
+        n_layer: o.n_layer, n_head: o.n_head, n_embd: o.n_embd, block_size: o.block_size, vocab_size: corpus.vocab.len(),
+    }
+    let params = clotgpt.model.init(config, o.seed)
+    say("${corpus.train.len()} training and ${corpus.val.len()} validation tokens, ${corpus.vocab.len()} distinct")?
+    say("${clotgpt.model.count(params)} parameters, ${o.batch_size * o.block_size} tokens per step")?
+
+    let schedule = clotgpt.trainer.Schedule {
+        learning_rate: o.learning_rate, min_lr: o.min_lr, warmup_iters: o.warmup_iters, lr_decay_iters: o.max_iters,
+    }
+    let adam = clotgpt.trainer.Adam { beta1: o.beta1, beta2: o.beta2, weight_decay: o.weight_decay, grad_clip: o.grad_clip }
+    let trainer = clotgpt.trainer.Trainer.new(config, move params, o.batch_size, o.share, o.dropout, o.seed)
+    // Separate streams, so how often we evaluate does not change what we train on.
+    let batches = std.rand.seeded(o.seed + 1_000_000)
+    let evals = std.rand.seeded(o.seed + 2_000_000)
+    let losses = "iter,loss\n"
+    let scores = "iter,train_loss,val_loss\n"
+    let best = std.f32.INFINITY
+    let begun = std.perf.now_ns()
+    let training_ns: u64 = 0
+
+    for iter in 0..=o.max_iters {
+        if iter % o.eval_interval == 0 || iter == o.max_iters {
+            let train_loss = trainer.evaluate(corpus.train, mut evals, o.eval_iters)
+            let val_loss = trainer.evaluate(corpus.val, mut evals, o.eval_iters)
+            say("step $iter: train loss ${fixed(train_loss)}, val loss ${fixed(val_loss)}")?
+            scores.push("$iter,${fixed(train_loss)},${fixed(val_loss)}\n")
+            if val_loss < best {
+                best = val_loss
+                std.sys.Fs.write(std.path.join(o.out_dir, "model.bin"), clotgpt.checkpoint.encode(config, corpus.vocab, trainer.params))?
+            }
+            if o.keep_all {
+                std.sys.Fs.write(std.path.join(o.out_dir, "model-$iter.bin"), clotgpt.checkpoint.encode(config, corpus.vocab, trainer.params))?
+            }
+            std.sys.write_text(std.path.join(o.out_dir, "loss.csv"), losses)?
+            std.sys.write_text(std.path.join(o.out_dir, "eval.csv"), scores)?
+        }
+        if iter == o.max_iters { break }
+        let t0 = std.perf.now_ns()
+        let loss = trainer.step(corpus.train, mut batches, adam, schedule.at(iter))
+        let ns = std.perf.now_ns() - t0
+        training_ns += ns
+        losses.push("$iter,${fixed(loss)}\n")
+        if iter % o.log_interval == 0 { say("iter $iter: loss ${fixed(loss)}, time ${ms(ns)}ms")? }
+    }
+    let seconds = (std.perf.now_ns() - begun) / 1_000_000_000
+    say("done in ${seconds}s, ${ms(training_ns / std.num.max(o.max_iters, 1))}ms per training step, best val loss ${fixed(best)}")?
+}
+
+priv fn fixed(x: f32) -> str { std.text.fmt_f32_fixed(x, 4) }
+priv fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 2) }

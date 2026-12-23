@@ -4,7 +4,7 @@
 # ///
 """Runs nanoGPT's own train.py, unmodified, and writes its results the way `clotgpt train` does.
 
-    uv run compare/nanogpt.py OUT_DIR [train.py options, such as --device=mps]
+    uv run eval/nanogpt.py OUT_DIR [train.py options, such as --device=mps]
 
 OUT_DIR gets loss.csv and eval.csv, and model-STEP.bin for every evaluation after step 0, so clotgpt
 can score and plot nanoGPT's models exactly as it does its own.
@@ -26,7 +26,7 @@ DATA = NANOGPT / "data" / "shakespeare_char"
 
 
 def export(checkpoint: dict, vocab: bytes, path: Path) -> None:
-    """Writes the format that checkpoint.blood describes. clotgpt keeps `y = x W`, so nn.Linear's
+    """Writes the format that model/checkpoint.blood describes. clotgpt keeps `y = x W`, so nn.Linear's
     weights, which PyTorch keeps as `y = x W'`, are transposed."""
     args, weights = checkpoint["model_args"], checkpoint["model"]
     assert not args["bias"], "clotgpt's layers have no biases"
