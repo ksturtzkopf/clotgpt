@@ -1,0 +1,124 @@
+namespace clotgpt.kernels
+
+priv fn noise(n: u64, seed: u64) -> Vec<f32> {
+    let rng = std.rand.seeded(seed)
+    [rng.normal_f32() for _ in 0..n]
+}
+
+/// The textbook triple loop.
+priv fn slow_gemm(m: u64, n: u64, k: u64, a: [f32], sa: Stride, b: [f32], sb: Stride, mut c: [f32]) {
+    for i in 0..m {
+        for j in 0..n {
+            for p in 0..k { c[i * n + j] += a[i * sa.row + p * sa.col] * b[p * sb.row + j * sb.col] }
+        }
+    }
+}
+
+priv fn check_gemm(m: u64, n: u64, k: u64, ta: bool, tb: bool) -> f32 {
+    let a = noise(m * k, 1)
+    let b = noise(k * n, 2)
+    let sa = if ta { flipped(m) } else { plain(k) }
+    let sb = if tb { flipped(k) } else { plain(n) }
+    let fast = noise(m * n, 3)
+    let slow = fast.clone()
+    let s = Scratch.new()
+    gemm(m, n, k, a, sa, b, sb, mut fast, mut s)
+    slow_gemm(m, n, k, a, sa, b, sb, mut slow)
+    let worst: f32 = 0.0
+    for i in 0..m * n { worst = std.f32.max(worst, (fast[i] - slow[i]).abs()) }
+    worst
+}
+
+test "gemm matches the triple loop on whole and ragged sizes, transposed or not" {
+    assert check_gemm(6, 16, 8, false, false) < 0.0001
+    assert check_gemm(1, 1, 1, false, false) < 0.0001
+    assert check_gemm(7, 17, 9, false, false) < 0.0001
+    assert check_gemm(13, 33, 20, true, false) < 0.0001
+    assert check_gemm(13, 33, 20, false, true) < 0.0001
+    assert check_gemm(5, 40, 401, true, true) < 0.001
+}
+
+/// 64 x 128 times 128 x 512: the first MLP layer. 4_194_304 multiply-adds per step.
+pub fn bench_gemm_mlp(mut b: std.perf.Bencher) -> u64 {
+    let x = noise(64 * 128, 1)
+    let w = noise(128 * 512, 2)
+    let y: Vec<f32> = Vec.filled<f32>(64 * 512, 0.0)
+    let s = Scratch.new()
+    while b.step() { gemm(64, 512, 128, x, plain(128), w, plain(512), mut y, mut s) }
+    y[5].to_bits().to_u64()
+}
+
+/// `Phi(x)` in f64 by Simpson's rule, as a reference for the GELU polynomial.
+priv fn slow_cdf(x: f64) -> f64 {
+    let n: u64 = 2000
+    let h = x / n.to_f64()
+    let acc: f64 = 0.0
+    for i in 0..=n {
+        let t = h * i.to_f64()
+        let c: f64 = if i == 0 || i == n { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 }
+        acc += c * std.f64.exp(-0.5 * t * t)
+    }
+    0.5 + acc * h / 3.0 / std.f64.TAU.sqrt()
+}
+
+test "gelu and its slope match numerical integration, tails included" {
+    let x: Vec<f32> = [-6.0 + i.to_f32() * 0.37 for i in 0u64..35]
+    let y: Vec<f32> = Vec.filled<f32>(35, 0.0)
+    let slope: Vec<f32> = Vec.filled<f32>(35, 0.0)
+    gelu(x, mut y, mut slope)
+    for i in 0..35 {
+        let v = x[i].to_f64()
+        let cdf = slow_cdf(v)
+        assert (y[i].to_f64() - v * cdf).abs() < 0.000002
+        assert (slope[i].to_f64() - cdf - v * std.f64.exp(-0.5 * v * v) / std.f64.TAU.sqrt()).abs() < 0.000002
+    }
+}
+
+test "softmax matches scalar exp and returns the log of the sum" {
+    let x = noise(13, 5)
+    let y: Vec<f32> = Vec.filled<f32>(13, 0.0)
+    let lse = softmax(x, mut y)
+    let total: f64 = 0.0
+    for v in x { total += std.f64.exp(v.to_f64()) }
+    assert (lse.to_f64() - std.f64.ln(total)).abs() < 0.000001
+    for i in 0..13 { assert (y[i].to_f64() - std.f64.exp(x[i].to_f64()) / total).abs() < 0.0000005 }
+}
+
+test "adamw matches the scalar formula" {
+    let w = noise(11, 1)
+    let g = noise(11, 2)
+    let m = noise(11, 3)
+    let v = [x * x for x in noise(11, 4)]
+    let w0 = w.clone()
+    let m0 = m.clone()
+    let v0 = v.clone()
+    let h = AdamW { beta1: 0.9, beta2: 0.99, eps: 0.00000001, step: 0.01, root: 2.0, keep: 0.999, clip: 0.5 }
+    adamw(h, mut w, g, mut m, mut v)
+    for i in 0..11 {
+        let gi = g[i] * 0.5
+        let mi = 0.9 * m0[i] + 0.1 * gi
+        let vi = 0.99 * v0[i] + 0.01 * gi * gi
+        assert (m[i] - mi).abs() < 0.000001 && (v[i] - vi).abs() < 0.000001
+        assert (w[i] - (w0[i] * 0.999 - 0.01 * mi / (vi.sqrt() * 2.0 + 0.00000001))).abs() < 0.00001
+    }
+}
+
+/// 32_768 elements per step.
+pub fn bench_gelu(mut b: std.perf.Bencher) -> u64 {
+    let x = noise(32768, 1)
+    let y = x.clone()
+    let d = x.clone()
+    while b.step() { gelu(x, mut y, mut d) }
+    y[7].to_bits().to_u64()
+}
+
+/// 32_768 elements per step.
+pub fn bench_adamw(mut b: std.perf.Bencher) -> u64 {
+    let w = noise(32768, 1)
+    let g = noise(32768, 2)
+    let m = g.clone()
+    let v = [x * x for x in g]
+    let h = AdamW { beta1: 0.9, beta2: 0.99, eps: 0.00000001, step: 0.0001, root: 1.0, keep: 0.9999, clip: 1.0 }
+    while b.step() { adamw(h, mut w, g, mut m, mut v) }
+    w[7].to_bits().to_u64()
+}

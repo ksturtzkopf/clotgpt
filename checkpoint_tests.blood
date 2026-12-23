@@ -1,0 +1,33 @@
+namespace clotgpt.checkpoint
+
+const TINY: clotgpt.model.Config = clotgpt.model.Config { n_layer: 1, n_head: 2, n_embd: 8, block_size: 6, vocab_size: 3 }
+
+priv fn refused(bytes: [u8]) -> bool {
+    try {
+        let _ = decode(bytes)?
+        false
+    } catch {
+        Bad { .. } => true,
+    }
+}
+
+test "a checkpoint comes back unchanged, and a damaged one is refused" {
+    let ps = clotgpt.model.init(TINY, 5)
+    let file = encode(TINY, b"abc", ps)
+    let back = decode(file)?
+    assert back.config == TINY
+    assert back.vocab == b"abc"
+    for i in 0..ps.len() { assert back.params[i].w == ps[i].w }
+    assert refused(file.view_of()[0..file.len() - 1])
+    assert refused(file.view_of()[0..20])
+    assert refused(b"not a model at all")
+}
+
+test "the sampler writes only bytes from the vocabulary, past the context length too" {
+    let model = Model { config: TINY, vocab: b"abc", params: clotgpt.model.init(TINY, 5) }
+    let s = clotgpt.sampler.Sampler.new(move model, "ab", 1)
+    for _ in 0..20 {
+        let b = s.next(1.0)
+        assert b == 'a' || b == 'b' || b == 'c'
+    }
+}

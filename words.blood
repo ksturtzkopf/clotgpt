@@ -1,0 +1,126 @@
+/// How well models predict each word of a text.
+///
+/// A word's log perplexity is `-ln P(word | the text before it)` in nats: the sum of that over its
+/// characters, since that is what these models predict. It is averaged over everywhere the word occurs.
+namespace clotgpt.words
+
+const TAPES: u64 = 12
+const SEQS: u64 = 2
+
+/// `-ln P(ids[i] | the tokens before it)` for every token but the first, which gets 0. Windows
+/// overlap so that each token after the first window has at least a quarter of the context to go on.
+pub fn score(m: clotgpt.checkpoint.Model, ids: [u8]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let block = m.config.block_size
+    assert ids.len() > block
+    let overlap = block / 4
+    let stride = block - overlap
+    let last = ids.len() - 1 - block
+    let windows = (last + stride - 1) / stride + 1
+    let graph = clotgpt.model.build(m.config, m.params, SEQS, 0.0)
+    let tapes = [clotgpt.graph.Tape.new(graph, SEQS * block, 0) for _ in 0..TAPES]
+    let shared: view clotgpt.graph.Graph = graph
+    let params = m.params.view_of()
+    let out = clotgpt.graph.zeros(ids.len())
+    let done: u64 = 0
+    while done < windows {
+        for s in 0..TAPES * SEQS {
+            let from = start(done + s, windows, stride, last)
+            for i in 0..block {
+                tapes[s / SEQS].tokens[s % SEQS * block + i] = ids[from + i].to_u64()
+                tapes[s / SEQS].targets[s % SEQS * block + i] = ids[from + i + 1].to_u64()
+            }
+        }
+        std.tasks.par_for_chunks_mut(mut tapes, 1) { _, mut chunk =>
+            clotgpt.graph.forward(shared, params, mut chunk[0], false)
+        }
+        for s in 0..TAPES * SEQS {
+            let from = start(done + s, windows, stride, last)
+            let skip: u64 = if from == 0 { 0 } else { overlap }
+            for i in skip..block { out[from + i + 1] = tapes[s / SEQS].row_loss(s % SEQS * block + i) }
+        }
+        done += TAPES * SEQS
+    }
+    out
+}
+
+/// Where window `k` begins. The last one ends with the text, and stands in for any past it.
+priv fn start(k: u64, windows: u64, stride: u64, last: u64) -> u64 {
+    std.num.min(std.num.min(k, windows - 1) * stride, last)
+}
+
+pub struct Word {
+    pub text: str
+    pub count: u64
+    /// Its log perplexity under each model added, in order.
+    pub nats: Vec<f64>
+}
+
+/// Every distinct word of a text, in the order they first appear.
+pub struct Table {
+    pub words: Vec<Word>
+    /// How many words the text has in all.
+    pub count: u64
+    /// The log perplexity of the average word under each model added.
+    pub nats: Vec<f64>
+    /// Where each occurrence starts and ends, and which word it is.
+    spans: Vec<(u64, u64, u64)>
+}
+
+/// Finds the words of `text`: runs of letters and apostrophes with at least one letter, as they are
+/// written, so `The` and `the` are two words. One that opens the text is left out: nothing predicts it.
+pub fn Table.new(text: [u8]) -> Table {
+    let t = Table { words: [], count: 0, nats: [], spans: [] }
+    let index: Map<str, u64> = Map.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let from = at
+        let letters: u64 = 0
+        while at < text.len() && (is_letter(text[at]) || text[at] == '\'') {
+            if is_letter(text[at]) { letters += 1 }
+            at += 1
+        }
+        if letters > 0 && from > 0 {
+            let word = std.text.from_utf8_lossy(text[from..at])
+            let id = index.lookup(word) ?? t.words.len()
+            if id == t.words.len() {
+                t.words.push(Word { text: word.clone(), count: 0, nats: [] })
+                index.insert(move word, id)
+            }
+            t.words[id].count += 1
+            t.count += 1
+            t.spans.push((from, at, id))
+        }
+        if at == from { at += 1 }
+    }
+    t
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Adds one model's log perplexities, given its [[score]] of the same text.
+pub fn Table.add(mut t: Table, losses: [f32]) {
+    let sums = [0.0f64 for _ in 0..t.words.len()]
+    let total: f64 = 0.0
+    for (from, to, id) in t.spans {
+        for i in from..to {
+            sums[id] += losses[i].to_f64()
+            total += losses[i].to_f64()
+        }
+    }
+    for id in 0..sums.len() { t.words[id].nats.push(sums[id] / t.words[id].count.to_f64()) }
+    t.nats.push(total / t.count.to_f64())
+}
+
+/// The words at frequency ranks 1, 2, 4, 8 and so on: a fair spread from the commonest to the rare.
+pub fn Table.spread(t: Table) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..t.words.len()]
+    let words = t.words.view_of()
+    order.sort_by { a, b => words[b].count.cmp(words[a].count).then(a.cmp(b)) }
+    let picked: Vec<u64> = []
+    let rank: u64 = 1
+    while rank <= order.len() {
+        picked.push(order[rank - 1])
+        rank *= 2
+    }
+    picked
+}

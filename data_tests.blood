@@ -1,0 +1,8 @@
+namespace clotgpt.data
+
+test "the vocabulary is sorted, and the text is split 90/10" {
+    let c = Corpus.new("hello world hello wor")
+    assert c.vocab == b" dehlorw"
+    assert c.train.len() == 18 && c.val.len() == 3
+    assert c.val == encode(c.vocab, "wor")
+}

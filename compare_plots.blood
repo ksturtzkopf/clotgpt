@@ -1,0 +1,209 @@
+/// Plots that set clotgpt beside nanoGPT.
+namespace clotgpt.plot
+
+const BLOOD: str = "stroke=\"var(--one)\" stroke-width=\"2\""
+/// Wide and pale, so that it still shows where the two lines coincide.
+const NANOGPT: str = "stroke=\"var(--two)\" stroke-width=\"5\" opacity=\".55\""
+
+/// The logs of one training run.
+pub struct Run {
+    batches: Vec<Vec<f64>>
+    evals: Vec<Vec<f64>>
+}
+
+pub fn Run.new(batches_csv: str, evals_csv: str) -> Run fails { Unusable } {
+    Run { batches: parse(batches_csv, 2)?, evals: parse(evals_csv, 3)? }
+}
+
+/// The steps to compare in detail: each evaluation at least twice as far as the last, then the final one.
+pub fn Run.milestones(r: Run) -> Vec<u64> {
+    let last = r.evals[r.evals.len() - 1][0]
+    let picked: Vec<u64> = []
+    let next: f64 = 1.0
+    for e in r.evals {
+        if e[0] >= next {
+            picked.push(e[0].to_u64())
+            next = e[0] * 2.0
+        }
+    }
+    if picked.is_empty() || picked[picked.len() - 1] != last.to_u64() { picked.push(last.to_u64()) }
+    picked
+}
+
+/// How many steps each point of a training curve averages.
+const SMOOTH: u64 = 20
+
+/// Both runs' training and validation loss over time, side by side.
+pub fn compare_loss(blood: Run, nanogpt: Run) -> str {
+    let end = blood.evals[blood.evals.len() - 1][0]
+    let low = std.f64.min(least(blood.evals), least(nanogpt.evals))
+    let s = open(400.0, "Loss while training: Blood and nanoGPT", "Mean cross-entropy per character, in nats. Lower is better.")
+    s.push(key(56.0, [("Blood", BLOOD, 72.0), ("nanoGPT (PyTorch)", NANOGPT, 0.0)]))
+    for (title, left, ours, theirs) in [
+        ("Training batches, averaged over $SMOOTH steps", 28.0f64, smooth(blood.batches), smooth(nanogpt.batches)),
+        ("Validation text", 402.0, validation(blood.evals), validation(nanogpt.evals)),
+    ] {
+        let a = Axes { left, right: left + 238.0, top: 92.0, bottom: 362.0, x_max: std.f64.max(end, 1.0), y_min: (low * 2.0).floor() / 2.0, y_max: 4.5 }
+        s.push(text(left, 80.0, "value", "start", title))
+        s.push(a.frame(0.5, 1, 3))
+        s.push(text((a.left + a.right) / 2.0, a.bottom + 34.0, "", "middle", "Training step"))
+        s.push(a.path(theirs, 1, "class=\"line\" style=\"stroke-width:5\" $NANOGPT"))
+        s.push(a.path(ours, 1, "class=\"line\" $BLOOD"))
+        s.push(a.ends(ours[ours.len() - 1][1], "Blood", theirs[theirs.len() - 1][1], "nanoGPT"))
+    }
+    s.push("</svg>\n")
+    s
+}
+
+/// The mean of each whole group of [[SMOOTH]] batches, or every batch of a run too short for one.
+priv fn smooth(batches: [Vec<f64>]) -> Vec<Vec<f64>> {
+    let size: u64 = if batches.len() < SMOOTH { 1 } else { SMOOTH }
+    let out: Vec<Vec<f64>> = []
+    for g in 0..batches.len() / size {
+        let step: f64 = 0.0
+        let loss: f64 = 0.0
+        for i in g * size..(g + 1) * size {
+            step += batches[i][0]
+            loss += batches[i][1]
+        }
+        out.push([step / size.to_f64(), loss / size.to_f64()])
+    }
+    out
+}
+
+/// Each evaluation's step and validation loss.
+priv fn validation(evals: [Vec<f64>]) -> Vec<Vec<f64>> { [[e[0], e[2]] for e in evals] }
+
+priv fn least(rows: [Vec<f64>]) -> f64 {
+    let low = rows[0][1]
+    for r in rows { low = std.f64.min(low, std.f64.min(r[1], r[2])) }
+    low
+}
+
+/// A small plot per word: its log perplexity under each model as training goes on. The table's columns
+/// must be Blood then nanoGPT for each of `steps`.
+pub fn compare_words(t: clotgpt.words.Table, steps: [u64]) -> str {
+    // The average word, then every other word of the spread, which reaches the rare ones in 7 plots.
+    let picked: Vec<Option<u64>> = [.None]
+    let spread = t.spread()
+    for i in 0..spread.len() {
+        if i % 2 == 0 && picked.len() < 8 { picked.push(.Some(spread[i])) }
+    }
+    // Each row of plots has its own scale, since rare words are so much harder than common ones.
+    let highs: [f64; 2] = [5.0; 2]
+    for i in 0..picked.len() {
+        for v in nats_of(t, picked[i]) { highs[i / 4] = std.f64.max(highs[i / 4], v) }
+    }
+    let s = open(438.0, "Predicting a word, as training goes on",
+        "Log perplexity of the whole word in nats, averaged over everywhere it occurs in the training text. Lower is better.")
+    s.push(key(56.0, [("Blood", BLOOD, 72.0), ("nanoGPT (PyTorch)", NANOGPT, 0.0)]))
+    for i in 0..picked.len() {
+        let left = 24.0 + (i % 4).to_f64() * 184.0
+        let top = 112.0 + (i / 4).to_f64() * 176.0
+        let a = Axes { left, right: left + 150.0, top, bottom: top + 112.0, x_max: steps[steps.len() - 1].to_f64(), y_min: 0.0, y_max: (highs[i / 4] / 5.0).ceil() * 5.0 }
+        let nats = nats_of(t, picked[i])
+        let (name, note) = match picked[i] {
+            .None => ("All words", "average of ${commas(t.count)}"),
+            .Some(w) => (t.words[w].text.clone(), times(t.words[w].count)),
+        }
+        s.push(text(left, top - 22.0, "title", "start", name))
+        s.push(text(left, top - 8.0, "", "start", note))
+        s.push(a.frame(5.0, 0, 1))
+        for (from, look) in [(1u64, "style=\"stroke-width:5\" $NANOGPT"), (0, BLOOD)] {
+            let line: Vec<Vec<f64>> = [[steps[k].to_f64(), nats[k * 2 + from]] for k in 0..steps.len()]
+            s.push(a.path(line, 1, "class=\"line\" $look"))
+        }
+    }
+    s.push("</svg>\n")
+    s
+}
+
+/// Under every model, the log perplexity of one word, or of the average word.
+priv fn nats_of(t: clotgpt.words.Table, word: Option<u64>) -> Vec<f64> {
+    match word {
+        .None => t.nats.clone(),
+        .Some(w) => t.words[w].nats.clone(),
+    }
+}
+
+priv fn times(count: u64) -> str { if count == 1 { "seen once" } else { "seen ${commas(count)} times" } }
+
+const BINS: u64 = 44
+
+/// Every distinct word placed by its log perplexity under each model, early and at the end of training.
+pub fn compare_every_word(t: clotgpt.words.Table, steps: [u64]) -> str {
+    let high: f64 = 5.0
+    for w in t.words {
+        for v in w.nats { high = std.f64.max(high, v) }
+    }
+    high = std.f64.min((high / 5.0).ceil() * 5.0, 40.0)
+    let s = open(452.0, "Every word, under both models",
+        "All ${commas(t.words.len())} distinct words of the training text by log perplexity in nats, up to ${high.to_u64()} or more. On the dashed line, the models agree.")
+    // How many words a shade stands for, up to and including.
+    let limits: [u64; 5] = [1, 5, 25, 125, 0]
+    let names: [str; 5] = ["1 word", "2-5", "6-25", "26-125", "more words"]
+    for i in 0u64..5 {
+        s.push("<rect x=\"${n(i.to_f64() * 62.0)}\" y=\"47\" width=\"10\" height=\"10\" fill=\"var(--three)\" fill-opacity=\"${shade(i)}\"/>\n")
+        s.push(text(i.to_f64() * 62.0 + 15.0, 56.0, "", "start", names[i]))
+    }
+    for (k, left) in [(0u64, 32.0f64), (steps.len() - 1, 406.0)] {
+        let a = Axes { left, right: left + 308.0, top: 92.0, bottom: 400.0, x_max: high, y_min: 0.0, y_max: high }
+        s.push(text(left, 80.0, "value", "start", "After ${commas(steps[k])} steps"))
+        s.push(a.frame(high / 4.0, 0, 4))
+        s.push(text((a.left + a.right) / 2.0, a.bottom + 34.0, "", "middle", "nanoGPT"))
+        s.push("<text transform=\"translate(${n(left - 24.0)} ${n((a.top + a.bottom) / 2.0)}) rotate(-90)\" text-anchor=\"middle\">Blood</text>\n")
+        let counts: Vec<u64> = Vec.filled<u64>(BINS * BINS, 0)
+        for w in t.words { counts[bin(w.nats[k * 2], high) * BINS + bin(w.nats[k * 2 + 1], high)] += 1 }
+        let cell = 308.0 / BINS.to_f64()
+        for i in 0u64..5 {
+            let d = ""
+            for y in 0..BINS {
+                for x in 0..BINS {
+                    let c = counts[y * BINS + x]
+                    let above = i == 0 || c > limits[i - 1]
+                    if c > 0 && above && (i == 4 || c <= limits[i]) {
+                        d.push("M${n(a.left + x.to_f64() * cell)} ${n(a.bottom - (y + 1).to_f64() * cell)}h6.5v6.5h-6.5z")
+                    }
+                }
+            }
+            if !d.is_empty() { s.push("<path d=\"$d\" fill=\"var(--three)\" fill-opacity=\"${shade(i)}\"/>\n") }
+        }
+        s.push(rule(a.left, a.bottom, a.right, a.top, "stroke=\"var(--quiet)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\""))
+    }
+    s.push("</svg>\n")
+    s
+}
+
+priv fn shade(i: u64) -> str { std.text.fmt_f64_fixed(0.2 + 0.2 * i.to_f64(), 1) }
+
+priv fn bin(v: f64, high: f64) -> u64 { std.num.min((v / high * BINS.to_f64()).to_u64(), BINS - 1) }
+
+/// The spread of words as a Markdown table, each cell Blood's log perplexity then nanoGPT's.
+pub fn word_table(t: clotgpt.words.Table, steps: [u64]) -> str {
+    let s = "| Word | Times seen |"
+    for k in steps { s.push(" Step ${commas(k)} |") }
+    s.push("\n|---|---:|")
+    for _ in steps { s.push("---:|") }
+    s.push("\n| **Average word** | ${commas(t.count)} |${cells(t.nats)}\n")
+    for w in t.spread() { s.push("| ${t.words[w].text} | ${commas(t.words[w].count)} |${cells(t.words[w].nats)}\n") }
+    s
+}
+
+priv fn cells(nats: [f64]) -> str {
+    let s = ""
+    for k in 0..nats.len() / 2 { s.push(" ${std.text.fmt_f64_fixed(nats[k * 2], 2)} / ${std.text.fmt_f64_fixed(nats[k * 2 + 1], 2)} |") }
+    s
+}
+
+/// Every distinct word in the order it first appears, with a pair of columns for each step.
+pub fn word_csv(t: clotgpt.words.Table, steps: [u64]) -> str {
+    let s = "word,count"
+    for k in steps { s.push(",blood_$k,nanogpt_$k") }
+    s.push("\n")
+    for w in t.words {
+        s.push("${w.text},${w.count}")
+        for v in w.nats { s.push(",${std.text.fmt_f64_fixed(v, 3)}") }
+        s.push("\n")
+    }
+    s
+}

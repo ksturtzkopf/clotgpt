@@ -1,0 +1,48 @@
+namespace clotgpt.words
+
+const TINY: clotgpt.model.Config = clotgpt.model.Config { n_layer: 1, n_head: 2, n_embd: 8, block_size: 8, vocab_size: 5 }
+
+test "every token gets the loss of a window that ends at or after it, whatever the text's length" {
+    let m = clotgpt.checkpoint.Model { config: TINY, vocab: b"abcde", params: clotgpt.model.init(TINY, 3) }
+    for p in mut m.params {
+        if p.rows > 1 { clotgpt.kernels.scale(mut p.w, 20.0) }
+    }
+    provide { std.tasks.PoolTasks } {
+        for length in [9u64, 10, 15, 16, 200, 333] {
+            let ids: Vec<u8> = [(i * i % 5).to_u8() for i in 0..length]
+            let got = score(m, ids)
+            assert got.len() == length && got[0] == 0.0
+            for i in 1..length { assert got[i] > 0.0 }
+            // The first window has no earlier text, so it must match a plain forward pass.
+            let g = clotgpt.model.build(TINY, m.params, 1, 0.0)
+            let t = clotgpt.graph.Tape.new(g, 8, 0)
+            for i in 0..8 {
+                t.tokens[i] = ids[i].to_u64()
+                t.targets[i] = ids[i + 1].to_u64()
+            }
+            clotgpt.graph.forward(g, m.params, mut t, false)
+            assert (clotgpt.kernels.sum(got.view_of()[1..9]) / 8.0 - t.loss()).abs() < 0.0001 || length < 16
+        }
+    }
+}
+
+test "words are found as written, counted, and averaged over where they occur" {
+    //          0123456789012345678901
+    let text = "Go, o'er the  'sea; the"
+    let t = Table.new(text)
+    assert t.count == 4 && t.words.len() == 3
+    assert t.words[0].text == "o'er" && t.words[1].text == "the" && t.words[2].text == "'sea"
+    assert t.words[1].count == 2
+    // The loss of each character is its position.
+    let positions: Vec<f32> = [i.to_f32() for i in 0u64..23]
+    t.add(positions)
+    assert t.words[0].nats[0] == 4.0 + 5.0 + 6.0 + 7.0
+    assert t.words[1].nats[0] == (9.0 + 10.0 + 11.0 + 20.0 + 21.0 + 22.0) / 2.0
+    assert (t.nats[0] - (22.0 + 93.0 + 62.0) / 4.0).abs() < 0.000001
+}
+
+test "the spread takes ranks 1, 2 and 4, and ties go to the word seen first" {
+    let t = Table.new("- d a a a b b c c e")
+    let picked = [t.words[i].text.clone() for i in t.spread()]
+    assert picked == ["a", "b", "d"]
+}

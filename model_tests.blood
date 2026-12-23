@@ -1,0 +1,65 @@
+namespace clotgpt.model
+
+const TINY: Config = Config { n_layer: 2, n_head: 2, n_embd: 8, block_size: 5, vocab_size: 7 }
+
+priv fn loaded_tape(g: clotgpt.graph.Graph, seqs: u64) -> clotgpt.graph.Tape {
+    let rows = seqs * TINY.block_size
+    let t = clotgpt.graph.Tape.new(g, rows, 1)
+    for i in 0..rows {
+        t.tokens[i] = i * 5 % 7
+        t.targets[i] = i * 3 % 7
+    }
+    t
+}
+
+test "a fresh model has nanoGPT's parameter count and guesses uniformly" {
+    let c = Config { n_layer: 4, n_head: 4, n_embd: 128, block_size: 64, vocab_size: 65 }
+    assert count(init(c, 1)) == 804096
+    let ps = init(TINY, 1)
+    let g = build(TINY, ps, 2, 0.0)
+    let t = loaded_tape(g, 2)
+    clotgpt.graph.forward(g, ps, mut t, false)
+    assert (t.loss() - std.f32.ln(7.0)).abs() < 0.05
+}
+
+test "the whole model's gradient predicts how the loss moves along it" {
+    let ps = init(TINY, 1)
+    // Larger weights than a fresh model's, so every path carries a real signal.
+    for p in mut ps {
+        if p.rows > 1 { clotgpt.kernels.scale(mut p.w, 15.0) }
+    }
+    let g = build(TINY, ps, 2, 0.0)
+    let t = loaded_tape(g, 2)
+    clotgpt.graph.forward(g, ps, mut t, true)
+    clotgpt.graph.backward(g, ps, mut t, 1.0)
+    let slope: f64 = 0.0
+    for i in 0..ps.len() {
+        ps[i].g = t.grads[i].clone()
+        slope += clotgpt.kernels.dot(ps[i].g, ps[i].g).to_f64()
+    }
+    let h: f32 = 0.002
+    for p in mut ps { clotgpt.kernels.add_scaled(mut p.w, p.g.clone(), h) }
+    clotgpt.graph.forward(g, ps, mut t, true)
+    let up = t.loss().to_f64()
+    for p in mut ps { clotgpt.kernels.add_scaled(mut p.w, p.g.clone(), -2.0 * h) }
+    clotgpt.graph.forward(g, ps, mut t, true)
+    let measured = (up - t.loss().to_f64()) / (2.0 * h.to_f64())
+    assert slope > 0.01
+    assert (measured / slope - 1.0).abs() < 0.01
+}
+
+test "a token cannot affect the logits before it, or another sequence's" {
+    let ps = init(TINY, 1)
+    let g = build(TINY, ps, 2, 0.0)
+    let logits = g.nodes[g.nodes.len() - 1].args[0]
+    let t = loaded_tape(g, 2)
+    clotgpt.graph.forward(g, ps, mut t, false)
+    let before = t.vals[logits].clone()
+    t.tokens[3] = 6
+    clotgpt.graph.forward(g, ps, mut t, false)
+    let after: view Vec<f32> = t.vals[logits]
+    for row in 0u64..10 {
+        let same = before.view_of()[row * 7..(row + 1) * 7] == after.view_of()[row * 7..(row + 1) * 7]
+        assert same == (row != 3 && row != 4)
+    }
+}

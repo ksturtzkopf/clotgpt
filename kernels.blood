@@ -1,0 +1,443 @@
+/// The numeric inner loops: a packed SIMD matrix multiply, and vectorised exp, GELU, softmax,
+/// layer norm and AdamW. Everything works on row-major `f32` slices, eight lanes at a time.
+namespace clotgpt.kernels
+
+/// Rows and columns of C the micro-kernel updates at once.
+const MR: u64 = 6
+const NR: u64 = 16
+/// Inner dimension per pass, so a packed panel of B stays in L1.
+const KC: u64 = 384
+
+/// Working memory for [[gemm]], reused between calls.
+pub struct Scratch {
+    pub a: Vec<f32>
+    pub b: Vec<f32>
+}
+
+pub fn Scratch.new() -> Scratch { Scratch { a: [], b: [] } }
+
+/// How a flat slice is read as a matrix: element `(i, j)` is at `i * row + j * col`.
+@derive(Copy)
+pub struct Stride {
+    pub row: u64
+    pub col: u64
+}
+
+/// A row-major matrix with `cols` columns.
+pub fn plain(cols: u64) -> Stride { Stride { row: cols, col: 1 } }
+
+/// The transpose of a row-major matrix that is stored with `cols` columns.
+pub fn flipped(cols: u64) -> Stride { Stride { row: 1, col: cols } }
+
+fn grow(mut v: Vec<f32>, n: u64) {
+    if v.len() < n { v = Vec.filled<f32>(n, 0.0) }
+}
+
+/// `C += A * B` for an `m x k` A and a `k x n` B. C is row-major with `n` columns.
+@overflow(wrap)
+pub fn gemm(m: u64, n: u64, k: u64, a: [f32], sa: Stride, b: [f32], sb: Stride, mut c: [f32], mut s: Scratch) {
+    let a_rows = (m + MR - 1) / MR * MR
+    let b_cols = (n + NR - 1) / NR * NR
+    grow(mut s.a, a_rows * KC)
+    grow(mut s.b, b_cols * KC)
+    let p0: u64 = 0
+    while p0 < k {
+        let kc = std.num.min(KC, k - p0)
+        pack_a(m, kc, a, sa, p0, mut s.a)
+        pack_b(n, kc, b, sb, p0, mut s.b)
+        let j: u64 = 0
+        while j < n {
+            let bp = s.b.view_of()[j * kc..(j + NR) * kc]
+            let i: u64 = 0
+            while i < m {
+                let ap = s.a.view_of()[i * kc..(i + MR) * kc]
+                if i + MR <= m && j + NR <= n {
+                    micro(kc, ap, bp, mut c, i * n + j, n)
+                } else {
+                    let edge: [f32; 96] = [0.0; 96]
+                    micro(kc, ap, bp, mut edge, 0, NR)
+                    for y in 0..std.num.min(MR, m - i) {
+                        for x in 0..std.num.min(NR, n - j) { c[(i + y) * n + j + x] += edge[y * NR + x] }
+                    }
+                }
+                i += MR
+            }
+            j += NR
+        }
+        p0 += kc
+    }
+}
+
+/// Copies A into slivers of `MR` rows.
+@overflow(wrap)
+priv fn pack_a(m: u64, kc: u64, a: [f32], sa: Stride, p0: u64, mut out: [f32]) {
+    let i: u64 = 0
+    while i < m {
+        pack_a_sliver(std.num.min(MR, m - i), kc, a, i * sa.row + p0 * sa.col, sa, mut out[i * kc..(i + MR) * kc])
+        i += MR
+    }
+}
+
+/// One sliver of A from offset `from`, with rows past `rows` zeroed.
+@overflow(wrap)
+priv fn pack_a_sliver(rows: u64, kc: u64, a: [f32], from: u64, sa: Stride, mut dst: [f32]) {
+    if rows < MR { std.slice.fill(mut dst, 0.0) }
+    for r in 0..rows {
+        let row = from + r * sa.row
+        for p in 0..kc { dst[p * MR + r] = a[row + p * sa.col] }
+    }
+}
+
+/// Copies B into slivers of `NR` columns.
+@overflow(wrap)
+priv fn pack_b(n: u64, kc: u64, b: [f32], sb: Stride, p0: u64, mut out: [f32]) {
+    let j: u64 = 0
+    while j < n {
+        pack_b_sliver(std.num.min(NR, n - j), kc, b, p0 * sb.row + j * sb.col, sb, mut out[j * kc..(j + NR) * kc])
+        j += NR
+    }
+}
+
+/// One sliver of B from offset `from`, with columns past `cols` zeroed.
+@overflow(wrap)
+priv fn pack_b_sliver(cols: u64, kc: u64, b: [f32], from: u64, sb: Stride, mut dst: [f32]) {
+    if cols == NR && sb.col == 1 {
+        for p in 0..kc {
+            let row = from + p * sb.row
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, row), mut dst, p * NR)
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, row + 8), mut dst, p * NR + 8)
+        }
+        return
+    }
+    if cols < NR { std.slice.fill(mut dst, 0.0) }
+    for x in 0..cols {
+        let col = from + x * sb.col
+        for p in 0..kc { dst[p * NR + x] = b[col + p * sb.row] }
+    }
+}
+
+/// `C[6 x 16] += A * B` on packed slivers; C starts at `at` and its rows are `ldc` apart.
+@overflow(wrap)
+@inline(never)
+priv fn micro(kc: u64, a: [f32], b: [f32], mut c: [f32], at: u64, ldc: u64) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let c00 = zero
+    let c01 = zero
+    let c10 = zero
+    let c11 = zero
+    let c20 = zero
+    let c21 = zero
+    let c30 = zero
+    let c31 = zero
+    let c40 = zero
+    let c41 = zero
+    let c50 = zero
+    let c51 = zero
+    for p in 0..kc {
+        let b0 = std.simd.f32x8.load_slice(b, p * NR)
+        let b1 = std.simd.f32x8.load_slice(b, p * NR + 8)
+        let ar: [f32] = a[p * MR..p * MR + MR]
+        let a0 = std.simd.f32x8.splat(ar[0])
+        c00 = std.simd.f32x8.fma(a0, b0, c00)
+        c01 = std.simd.f32x8.fma(a0, b1, c01)
+        let a1 = std.simd.f32x8.splat(ar[1])
+        c10 = std.simd.f32x8.fma(a1, b0, c10)
+        c11 = std.simd.f32x8.fma(a1, b1, c11)
+        let a2 = std.simd.f32x8.splat(ar[2])
+        c20 = std.simd.f32x8.fma(a2, b0, c20)
+        c21 = std.simd.f32x8.fma(a2, b1, c21)
+        let a3 = std.simd.f32x8.splat(ar[3])
+        c30 = std.simd.f32x8.fma(a3, b0, c30)
+        c31 = std.simd.f32x8.fma(a3, b1, c31)
+        let a4 = std.simd.f32x8.splat(ar[4])
+        c40 = std.simd.f32x8.fma(a4, b0, c40)
+        c41 = std.simd.f32x8.fma(a4, b1, c41)
+        let a5 = std.simd.f32x8.splat(ar[5])
+        c50 = std.simd.f32x8.fma(a5, b0, c50)
+        c51 = std.simd.f32x8.fma(a5, b1, c51)
+    }
+    add_row(mut c, at, c00, c01)
+    add_row(mut c, at + ldc, c10, c11)
+    add_row(mut c, at + ldc * 2, c20, c21)
+    add_row(mut c, at + ldc * 3, c30, c31)
+    add_row(mut c, at + ldc * 4, c40, c41)
+    add_row(mut c, at + ldc * 5, c50, c51)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn add_row(mut c: [f32], at: u64, lo: simd<f32, 8>, hi: simd<f32, 8>) {
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, at) + lo, mut c, at)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(c, at + 8) + hi, mut c, at + 8)
+}
+
+// Element-wise kernels. A tail shorter than eight lanes goes through a zero-padded vector, so the
+// last elements get exactly the same arithmetic as the rest.
+
+@overflow(wrap)
+@inline(always)
+priv fn load(xs: [f32], at: u64) -> simd<f32, 8> {
+    if at + 8 <= xs.len() { std.simd.f32x8.load_slice(xs, at) } else { load_tail(xs, at) }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn load_tail(xs: [f32], at: u64) -> simd<f32, 8> {
+    let part: [f32; 8] = [0.0; 8]
+    for i in at..xs.len() { part[i - at] = xs[i] }
+    std.simd.f32x8.from_array(part)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn store(v: simd<f32, 8>, mut xs: [f32], at: u64) {
+    if at + 8 <= xs.len() { std.simd.f32x8.store_slice(v, mut xs, at) } else { store_tail(v, mut xs, at) }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn store_tail(v: simd<f32, 8>, mut xs: [f32], at: u64) {
+    let part = std.simd.f32x8.to_array(v)
+    for i in at..xs.len() { xs[i] = part[i - at] }
+}
+
+/// `y += x`.
+@overflow(wrap)
+pub fn add_to(mut y: [f32], x: [f32]) requires y.len() == x.len() {
+    let i: u64 = 0
+    while i < x.len() {
+        store(load(y, i) + load(x, i), mut y, i)
+        i += 8
+    }
+}
+
+/// `y += s * x`.
+@overflow(wrap)
+pub fn add_scaled(mut y: [f32], x: [f32], s: f32) requires y.len() == x.len() {
+    let sv = std.simd.f32x8.splat(s)
+    let i: u64 = 0
+    while i < x.len() {
+        store(std.simd.f32x8.fma(load(x, i), sv, load(y, i)), mut y, i)
+        i += 8
+    }
+}
+
+/// `y += a * b`, element by element.
+@overflow(wrap)
+pub fn add_product(mut y: [f32], a: [f32], b: [f32]) requires y.len() == a.len() && y.len() == b.len() {
+    let i: u64 = 0
+    while i < y.len() {
+        store(std.simd.f32x8.fma(load(a, i), load(b, i), load(y, i)), mut y, i)
+        i += 8
+    }
+}
+
+/// The sum of `a * b`.
+@overflow(wrap)
+pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < a.len() {
+        acc = std.simd.f32x8.fma(load(a, i), load(b, i), acc)
+        i += 8
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// `2^k` for the integer `k` that rounding left in the low mantissa bits of `t`.
+@overflow(wrap)
+@inline(always)
+priv fn pow2(t: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.to_array(t)
+    let bits = std.simd.u32x8.from_array([
+        x[0].to_bits(), x[1].to_bits(), x[2].to_bits(), x[3].to_bits(),
+        x[4].to_bits(), x[5].to_bits(), x[6].to_bits(), x[7].to_bits(),
+    ])
+    let y = std.simd.u32x8.to_array((bits + std.simd.u32x8.splat(127)) << std.simd.u32x8.splat(23))
+    std.simd.f32x8.from_array([
+        std.f32.from_bits(y[0]), std.f32.from_bits(y[1]), std.f32.from_bits(y[2]), std.f32.from_bits(y[3]),
+        std.f32.from_bits(y[4]), std.f32.from_bits(y[5]), std.f32.from_bits(y[6]), std.f32.from_bits(y[7]),
+    ])
+}
+
+/// `e^x`, with `x` clamped to `[-87, 88]` so the answer is always a normal number.
+///
+/// `x = k ln2 + r` with `|r| <= ln2 / 2`: a degree-6 polynomial gives `e^r`, and adding
+/// `1.5 * 2^23` rounds `x / ln2` to `k` and leaves it where [[pow2]] can use it.
+@overflow(wrap)
+@inline(always)
+priv fn exp8(x0: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.min(std.simd.f32x8.max(x0, std.simd.f32x8.splat(-87.0)), std.simd.f32x8.splat(88.0))
+    let shift = std.simd.f32x8.splat(12_582_912.0)
+    let t = std.simd.f32x8.fma(x, std.simd.f32x8.splat(1.442_695), shift)
+    let k = t - shift
+    let r1 = std.simd.f32x8.fma(k, std.simd.f32x8.splat(-0.693_145_75), x)
+    let r = std.simd.f32x8.fma(k, std.simd.f32x8.splat(-0.000_001_428_606_8), r1)
+    let p = std.simd.f32x8.splat(0.001_388_888_9)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.008_333_334))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.041_666_668))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.166_666_67))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.5))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0))
+    p * pow2(t)
+}
+
+/// `y = x * Phi(x)`, the exact (erf) GELU, and its derivative `Phi(x) + x * phi(x)` in `slope`.
+///
+/// `Phi` comes from Abramowitz and Stegun 7.1.26, whose `e^(-x^2 / 2)` is also what `phi` needs.
+@overflow(wrap)
+pub fn gelu(x: [f32], mut y: [f32], mut slope: [f32]) requires x.len() == y.len() && x.len() == slope.len() {
+    let zero = std.simd.f32x8.splat(0.0)
+    let one = std.simd.f32x8.splat(1.0)
+    let i: u64 = 0
+    while i < x.len() {
+        let v = load(x, i)
+        let neg = v < zero
+        let size = std.simd.f32x8.select(neg, zero - v, v)
+        let e = exp8(v * v * std.simd.f32x8.splat(-0.5))
+        let t = one / std.simd.f32x8.fma(size, std.simd.f32x8.splat(0.231_641_89), one)
+        let p = std.simd.f32x8.splat(1.061_405_4)
+        p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(-1.453_152))
+        p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(1.421_413_8))
+        p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(-0.284_496_74))
+        p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.254_829_6))
+        let tail = p * t * e * std.simd.f32x8.splat(0.5)
+        let cdf = std.simd.f32x8.select(neg, tail, one - tail)
+        store(v * cdf, mut y, i)
+        store(std.simd.f32x8.fma(v * e, std.simd.f32x8.splat(0.398_942_3), cdf), mut slope, i)
+        i += 8
+    }
+}
+
+/// `y = softmax(x)`. Answers `ln(sum(e^x))`, so a caller can turn one entry into a log-probability.
+@overflow(wrap)
+pub fn softmax(x: [f32], mut y: [f32]) -> f32 requires x.len() == y.len() && x.len() > 0 {
+    let top = x[0]
+    for v in x { if v > top { top = v } }
+    let shift = std.simd.f32x8.splat(top)
+    let i: u64 = 0
+    while i < x.len() {
+        store(exp8(load(x, i) - shift), mut y, i)
+        i += 8
+    }
+    let total: f32 = sum(y)
+    scale(mut y, 1.0 / total)
+    top + std.f32.ln(total)
+}
+
+@overflow(wrap)
+pub fn sum(x: [f32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < x.len() {
+        acc = acc + load(x, i)
+        i += 8
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// `y *= s`.
+@overflow(wrap)
+pub fn scale(mut y: [f32], s: f32) {
+    let sv = std.simd.f32x8.splat(s)
+    let i: u64 = 0
+    while i < y.len() {
+        store(load(y, i) * sv, mut y, i)
+        i += 8
+    }
+}
+
+/// Layer norm of one row: `z = (x - mean) / sqrt(variance + eps)` and `y = z * w`.
+/// Answers the factor `1 / sqrt(variance + eps)`, which [[layer_norm_vjp]] needs.
+@overflow(wrap)
+pub fn layer_norm(x: [f32], w: [f32], mut z: [f32], mut y: [f32]) -> f32
+    requires x.len() == w.len() && x.len() == z.len() && x.len() == y.len() {
+    let n = x.len().to_f32()
+    let mean = sum(x) / n
+    let mv = std.simd.f32x8.splat(mean)
+    let i: u64 = 0
+    while i < x.len() {
+        store(load(x, i) - mv, mut z, i)
+        i += 8
+    }
+    let r = 1.0 / (dot(z, z) / n + 0.00001).sqrt()
+    let rv = std.simd.f32x8.splat(r)
+    i = 0
+    while i < x.len() {
+        let v = load(z, i) * rv
+        store(v, mut z, i)
+        store(v * load(w, i), mut y, i)
+        i += 8
+    }
+    r
+}
+
+/// Adds the gradient of [[layer_norm]] with respect to `x`. With `h = g * w`, that is
+/// `r * (h - mean(h) - z * mean(h * z))`: the two means come from moving x's mean and variance.
+@overflow(wrap)
+pub fn layer_norm_vjp(g: [f32], w: [f32], z: [f32], r: f32, mut dx: [f32])
+    requires g.len() == w.len() && g.len() == z.len() && g.len() == dx.len() {
+    let n = g.len().to_f32()
+    let sum_h = std.simd.f32x8.splat(0.0)
+    let sum_hz = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < g.len() {
+        let h = load(g, i) * load(w, i)
+        sum_h = sum_h + h
+        sum_hz = std.simd.f32x8.fma(h, load(z, i), sum_hz)
+        i += 8
+    }
+    let mean_h = std.simd.f32x8.splat(std.simd.f32x8.reduce_add(sum_h) / n)
+    let mean_hz = std.simd.f32x8.splat(std.simd.f32x8.reduce_add(sum_hz) / n)
+    let rv = std.simd.f32x8.splat(r)
+    i = 0
+    while i < g.len() {
+        let h = load(g, i) * load(w, i)
+        let d = h - mean_h - load(z, i) * mean_hz
+        store(std.simd.f32x8.fma(d, rv, load(dx, i)), mut dx, i)
+        i += 8
+    }
+}
+
+/// The numbers one AdamW step shares across every element.
+@derive(Copy)
+pub struct AdamW {
+    pub beta1: f32
+    pub beta2: f32
+    pub eps: f32
+    /// `lr / (1 - beta1^t)`.
+    pub step: f32
+    /// `1 / sqrt(1 - beta2^t)`.
+    pub root: f32
+    /// `1 - lr * weight_decay`.
+    pub keep: f32
+    /// The gradient-clipping factor.
+    pub clip: f32
+}
+
+/// One AdamW update of weights `w` with gradient `g` and moments `m` and `v`.
+@overflow(wrap)
+pub fn adamw(h: AdamW, mut w: [f32], g: [f32], mut m: [f32], mut v: [f32])
+    requires w.len() == g.len() && w.len() == m.len() && w.len() == v.len() {
+    let b1 = std.simd.f32x8.splat(h.beta1)
+    let c1 = std.simd.f32x8.splat(1.0 - h.beta1)
+    let b2 = std.simd.f32x8.splat(h.beta2)
+    let c2 = std.simd.f32x8.splat(1.0 - h.beta2)
+    let eps = std.simd.f32x8.splat(h.eps)
+    let step = std.simd.f32x8.splat(h.step)
+    let root = std.simd.f32x8.splat(h.root)
+    let keep = std.simd.f32x8.splat(h.keep)
+    let clip = std.simd.f32x8.splat(h.clip)
+    let i: u64 = 0
+    while i < w.len() {
+        let gi = load(g, i) * clip
+        let mi = load(m, i) * b1 + gi * c1
+        let vi = load(v, i) * b2 + gi * gi * c2
+        store(mi, mut m, i)
+        store(vi, mut v, i)
+        let denom = std.simd.f32x8.sqrt(vi) * root + eps
+        store(load(w, i) * keep - step * mi / denom, mut w, i)
+        i += 8
+    }
+}

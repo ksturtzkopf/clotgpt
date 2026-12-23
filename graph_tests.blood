@@ -1,0 +1,125 @@
+/// Every VJP against central differences: nudge one weight, and see how far the loss moves.
+namespace clotgpt.graph
+
+priv fn random_param(name: str, rows: u64, cols: u64, seed: u64) -> Param {
+    let rng = std.rand.seeded(seed)
+    Param.new(name, rows, cols, [rng.normal_f32() * 0.7 for _ in 0..rows * cols])
+}
+
+priv fn loss_at(g: Graph, params: [Param], mut t: Tape) -> f64 {
+    // The same dropout mask every time.
+    t.rng = std.rand.seeded(9)
+    forward(g, params, mut t, true)
+    t.loss().to_f64()
+}
+
+/// The worst disagreement between [[backward]] and central differences over every weight.
+priv fn worst_error(g: Graph, mut params: Vec<Param>, rows: u64) -> f64 {
+    let t = Tape.new(g, rows, 9)
+    for i in 0..rows {
+        t.tokens[i] = i * 7 % 5
+        t.targets[i] = i * 3 % 4
+    }
+    let _ = loss_at(g, params, mut t)
+    backward(g, params, mut t, 1.0)
+    let exact = [d.clone() for d in t.grads]
+    let worst: f64 = 0.0
+    let moved: f64 = 0.0
+    for p in 0..params.len() {
+        for i in 0..params[p].w.len() {
+            let w = params[p].w[i]
+            params[p].w[i] = w + 0.01
+            let up = loss_at(g, params, mut t)
+            params[p].w[i] = w - 0.01
+            let down = loss_at(g, params, mut t)
+            params[p].w[i] = w
+            worst = std.f64.max(worst, ((up - down) / 0.02 - exact[p][i].to_f64()).abs())
+            moved = std.f64.max(moved, exact[p][i].to_f64().abs())
+        }
+    }
+    // An all-zero gradient would agree with a loss that ignores the weights.
+    assert moved > 0.01
+    worst
+}
+
+test "vjp: matmul, both inputs" {
+    let ps: Vec<Param> = [random_param("a", 6, 5, 1), random_param("b", 5, 4, 2)]
+    let g = Graph.new(ps, 6)
+    let y = g.matmul(0, 1)
+    let _ = g.cross_entropy(y)
+    assert worst_error(g, mut ps, 6) < 0.0002
+}
+
+test "vjp: matmul_t, both inputs, and one matrix used twice" {
+    let ps: Vec<Param> = [random_param("a", 6, 5, 1), random_param("b", 4, 5, 2)]
+    let g = Graph.new(ps, 6)
+    let y = g.matmul_t(0, 1)
+    let _ = g.cross_entropy(y)
+    assert worst_error(g, mut ps, 6) < 0.0002
+
+    let one: Vec<Param> = [random_param("a", 6, 5, 3)]
+    let h = Graph.new(one, 6)
+    let z = h.matmul_t(0, 0)
+    let _ = h.cross_entropy(z)
+    assert worst_error(h, mut one, 6) < 0.0004
+}
+
+test "vjp: embed by token and by position" {
+    let ps: Vec<Param> = [random_param("tokens", 5, 4, 1), random_param("positions", 3, 4, 2)]
+    let g = Graph.new(ps, 3)
+    let a = g.embed(0, .Tokens, 6)
+    let b = g.embed(1, .Positions, 6)
+    let y = g.add(a, b)
+    let _ = g.cross_entropy(y)
+    assert worst_error(g, mut ps, 6) < 0.0002
+}
+
+test "vjp: gelu, scale and add" {
+    let ps: Vec<Param> = [random_param("a", 6, 9, 1), random_param("b", 6, 9, 2)]
+    let g = Graph.new(ps, 6)
+    let a = g.gelu(0)
+    let b = g.scale(1, -1.7)
+    let y = g.add(a, b)
+    let _ = g.cross_entropy(y)
+    assert worst_error(g, mut ps, 6) < 0.0002
+}
+
+test "vjp: layer norm, input and gain" {
+    let ps: Vec<Param> = [random_param("x", 6, 9, 1), random_param("gain", 1, 9, 2)]
+    let g = Graph.new(ps, 6)
+    let y = g.layer_norm(0, 1)
+    let _ = g.cross_entropy(y)
+    assert worst_error(g, mut ps, 6) < 0.0002
+}
+
+test "vjp: causal softmax" {
+    let ps: Vec<Param> = [random_param("x", 6, 6, 1), random_param("v", 6, 4, 2)]
+    let g = Graph.new(ps, 6)
+    let att = g.causal_softmax(0)
+    let y = g.matmul(att, 1)
+    let _ = g.cross_entropy(y)
+    assert worst_error(g, mut ps, 6) < 0.0002
+}
+
+test "vjp: dropout with a fixed mask" {
+    let ps: Vec<Param> = [random_param("x", 6, 9, 1)]
+    let g = Graph.new(ps, 6)
+    let y = g.dropout(0, 0.4)
+    let _ = g.cross_entropy(y)
+    assert worst_error(g, mut ps, 6) < 0.0004
+}
+
+test "vjp: block and tile, and tiling the blocks of a matrix rebuilds it" {
+    let ps: Vec<Param> = [random_param("x", 6, 8, 1)]
+    let g = Graph.new(ps, 6)
+    let parts: Vec<u64> = []
+    for r in 0..2 {
+        for c in 0..4 { parts.push(g.block(0, r * 3, 3, c * 2, 2)) }
+    }
+    let whole = g.tile(move parts, 4)
+    let _ = g.cross_entropy(whole)
+    assert worst_error(g, mut ps, 6) < 0.0002
+    let t = Tape.new(g, 6, 1)
+    forward(g, ps, mut t, false)
+    assert t.vals[whole] == ps[0].w
+}

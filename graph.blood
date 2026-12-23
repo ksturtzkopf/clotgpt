@@ -1,0 +1,400 @@
+/// Reverse-mode automatic differentiation over a fixed graph of matrix operations.
+///
+/// A [[Graph]] is a list of nodes in evaluation order and never changes once built, so every thread
+/// shares one. A [[Tape]] holds one evaluation of it: values, gradients, and whatever an operation's
+/// forward pass saves for its backward pass. [[backward]] walks the nodes from last to first and
+/// applies each operation's vector-Jacobian product (VJP): given `dL/d(output)`, add to `dL/d(input)`.
+namespace clotgpt.graph
+
+/// A trainable matrix with its gradient and AdamW moments.
+pub struct Param {
+    pub name: str
+    pub rows: u64
+    pub cols: u64
+    pub w: Vec<f32>
+    pub g: Vec<f32>
+    pub m: Vec<f32>
+    pub v: Vec<f32>
+}
+
+pub fn Param.new(name: str, rows: u64, cols: u64, move w: Vec<f32>) -> Param {
+    assert w.len() == rows * cols
+    let n = w.len()
+    Param { name: name.clone(), rows, cols, w, g: zeros(n), m: zeros(n), v: zeros(n) }
+}
+
+/// Which row numbers [[Op.Embed]] looks up.
+@derive(Copy)
+pub enum Ids {
+    Tokens
+    Positions
+}
+
+@derive(Copy)
+pub enum Op {
+    /// A trainable matrix. Parameters are the graph's first nodes, in `params` order.
+    Param
+    /// Rows of a table: `y[i] = table[ids[i]]`.
+    Embed(Ids)
+    /// `y = a * b`.
+    MatMul
+    /// `y = a * transpose(b)`.
+    MatMulT
+    /// `y = a + b`.
+    Add
+    /// `y = a * s`.
+    Scale(f32)
+    Gelu
+    /// Normalises each row of the first input, then multiplies by the gains in the second.
+    LayerNorm
+    /// Softmax of each row over columns `0..=row`; later columns are 0.
+    CausalSoftmax
+    /// Zeroes a share of the elements while training, and scales the rest up to make up for it.
+    Dropout(f32)
+    /// Copies the block of the input that starts at `(row, col)`.
+    Block { row: u64, col: u64 }
+    /// Lays equal-sized inputs out as a grid with this many across.
+    Tile(u64)
+    /// The mean cross-entropy of each row of logits against its target.
+    CrossEntropy
+}
+
+pub struct Node {
+    pub op: Op
+    pub rows: u64
+    pub cols: u64
+    pub args: Vec<u64>
+}
+
+pub struct Graph {
+    pub nodes: Vec<Node>
+    pub params: u64
+    /// Tokens per sequence, which is where positions start again from 0.
+    pub context: u64
+}
+
+/// A graph that holds only its parameters: node `i` is `params[i]`.
+pub fn Graph.new(params: [Param], context: u64) -> Graph {
+    let nodes = [Node { op: .Param, rows: p.rows, cols: p.cols, args: [] } for p in params]
+    Graph { nodes, params: params.len(), context }
+}
+
+priv fn Graph.push(mut g: Graph, op: Op, rows: u64, cols: u64, move args: Vec<u64>) -> u64 {
+    g.nodes.push(Node { op, rows, cols, args })
+    g.nodes.len() - 1
+}
+
+pub fn Graph.rows(g: Graph, id: u64) -> u64 { g.nodes[id].rows }
+pub fn Graph.cols(g: Graph, id: u64) -> u64 { g.nodes[id].cols }
+
+pub fn Graph.embed(mut g: Graph, table: u64, ids: Ids, rows: u64) -> u64 {
+    let cols = g.cols(table)
+    g.push(.Embed(ids), rows, cols, [table])
+}
+
+pub fn Graph.matmul(mut g: Graph, a: u64, b: u64) -> u64 {
+    assert g.cols(a) == g.rows(b)
+    let rows = g.rows(a)
+    let cols = g.cols(b)
+    g.push(.MatMul, rows, cols, [a, b])
+}
+
+pub fn Graph.matmul_t(mut g: Graph, a: u64, b: u64) -> u64 {
+    assert g.cols(a) == g.cols(b)
+    let rows = g.rows(a)
+    let cols = g.rows(b)
+    g.push(.MatMulT, rows, cols, [a, b])
+}
+
+pub fn Graph.add(mut g: Graph, a: u64, b: u64) -> u64 {
+    assert g.rows(a) == g.rows(b) && g.cols(a) == g.cols(b)
+    g.like(.Add, a, [a, b])
+}
+
+pub fn Graph.scale(mut g: Graph, a: u64, s: f32) -> u64 { g.like(.Scale(s), a, [a]) }
+pub fn Graph.gelu(mut g: Graph, a: u64) -> u64 { g.like(.Gelu, a, [a]) }
+
+pub fn Graph.layer_norm(mut g: Graph, a: u64, gain: u64) -> u64 {
+    assert g.rows(gain) == 1 && g.cols(gain) == g.cols(a)
+    g.like(.LayerNorm, a, [a, gain])
+}
+
+pub fn Graph.causal_softmax(mut g: Graph, a: u64) -> u64 {
+    assert g.rows(a) == g.cols(a)
+    g.like(.CausalSoftmax, a, [a])
+}
+
+/// `a` itself when `share` is 0.
+pub fn Graph.dropout(mut g: Graph, a: u64, share: f32) -> u64 {
+    if share == 0.0 { a } else { g.like(.Dropout(share), a, [a]) }
+}
+
+pub fn Graph.block(mut g: Graph, a: u64, row: u64, rows: u64, col: u64, cols: u64) -> u64 {
+    assert row + rows <= g.rows(a) && col + cols <= g.cols(a)
+    g.push(.Block { row, col }, rows, cols, [a])
+}
+
+pub fn Graph.tile(mut g: Graph, move parts: Vec<u64>, across: u64) -> u64 {
+    let rows = g.rows(parts[0]) * (parts.len() / across)
+    let cols = g.cols(parts[0]) * across
+    for p in parts { assert g.rows(p) == g.rows(parts[0]) && g.cols(p) == g.cols(parts[0]) }
+    g.push(.Tile(across), rows, cols, move parts)
+}
+
+pub fn Graph.cross_entropy(mut g: Graph, logits: u64) -> u64 { g.push(.CrossEntropy, 1, 1, [logits]) }
+
+/// A node with the same shape as `a`.
+priv fn Graph.like(mut g: Graph, op: Op, a: u64, move args: Vec<u64>) -> u64 {
+    let rows = g.rows(a)
+    let cols = g.cols(a)
+    g.push(op, rows, cols, move args)
+}
+
+/// One evaluation of a graph. Nothing in it is allocated again after [[Tape.new]].
+pub struct Tape {
+    /// The value of each node; empty for parameters, whose values live in `params`.
+    pub vals: Vec<Vec<f32>>
+    /// `dL/d(node)`, parameters included.
+    pub grads: Vec<Vec<f32>>
+    /// What a node's forward pass keeps for its backward pass.
+    saved: Vec<Vec<f32>>
+    pub tokens: Vec<u64>
+    pub targets: Vec<u64>
+    pub rng: std.rand.Rng
+    scratch: clotgpt.kernels.Scratch
+}
+
+pub fn Tape.new(g: Graph, rows: u64, seed: u64) -> Tape {
+    let t = Tape {
+        vals: [], grads: [], saved: [],
+        tokens: Vec.filled<u64>(rows, 0), targets: Vec.filled<u64>(rows, 0),
+        rng: std.rand.seeded(seed), scratch: clotgpt.kernels.Scratch.new(),
+    }
+    for node in g.nodes {
+        let size = node.rows * node.cols
+        t.vals.push(if node.op is .Param { [] } else { zeros(size) })
+        t.grads.push(zeros(size))
+        t.saved.push(zeros(match node.op {
+            .Gelu => size,
+            .Dropout(_) => size,
+            .LayerNorm => size + node.rows,
+            .CrossEntropy => g.rows(node.args[0]) * g.cols(node.args[0]),
+            _ => 0,
+        }))
+    }
+    t
+}
+
+/// The value of the last node, which is the loss.
+pub fn Tape.loss(t: Tape) -> f32 { t.vals[t.vals.len() - 1][0] }
+
+/// The loss of row `i` alone: `-ln` of the probability its target got.
+pub fn Tape.row_loss(t: Tape, i: u64) -> f32 {
+    let odds: view Vec<f32> = t.saved[t.saved.len() - 1]
+    -std.f32.ln(odds[i * (odds.len() / t.targets.len()) + t.targets[i]])
+}
+
+pub fn zeros(n: u64) -> Vec<f32> { Vec.filled<f32>(n, 0.0) }
+
+priv fn value(params: [Param], vals: Vec<Vec<f32>>, id: u64) -> [f32] from { params, vals } {
+    if id < params.len() { params[id].w.view_of() } else { vals[id].view_of() }
+}
+
+/// Evaluates every node. Dropout only acts when `training`.
+pub fn forward(g: Graph, params: [Param], mut t: Tape, training: bool) {
+    for id in g.params..g.nodes.len() {
+        let node: view Node = g.nodes[id]
+        // Moved out so that the node can write its own value while it reads the others.
+        let y = std.mem.take(mut t.vals[id])
+        let saved = std.mem.take(mut t.saved[id])
+        let a = value(params, t.vals, node.args[0])
+        let n = node.cols
+        match node.op {
+            .Param => {},
+            .Embed(ids) => {
+                for i in 0..node.rows {
+                    let from = row_id(ids, t.tokens, g.context, i) * n
+                    let _ = std.slice.copy_from(mut y.slice_mut(i * n, (i + 1) * n), a[from..from + n])
+                }
+            },
+            .MatMul => {
+                let b = value(params, t.vals, node.args[1])
+                let k = g.cols(node.args[0])
+                std.slice.fill(mut y, 0.0)
+                clotgpt.kernels.gemm(node.rows, n, k, a, clotgpt.kernels.plain(k), b, clotgpt.kernels.plain(n), mut y, mut t.scratch)
+            },
+            .MatMulT => {
+                let b = value(params, t.vals, node.args[1])
+                let k = g.cols(node.args[0])
+                std.slice.fill(mut y, 0.0)
+                clotgpt.kernels.gemm(node.rows, n, k, a, clotgpt.kernels.plain(k), b, clotgpt.kernels.flipped(k), mut y, mut t.scratch)
+            },
+            .Add => {
+                let _ = std.slice.copy_from(mut y, a)
+                clotgpt.kernels.add_to(mut y, value(params, t.vals, node.args[1]))
+            },
+            .Scale(s) => {
+                let _ = std.slice.copy_from(mut y, a)
+                clotgpt.kernels.scale(mut y, s)
+            },
+            .Gelu => clotgpt.kernels.gelu(a, mut y, mut saved),
+            .LayerNorm => {
+                let w = value(params, t.vals, node.args[1])
+                for i in 0..node.rows {
+                    let r = clotgpt.kernels.layer_norm(a[i * n..(i + 1) * n], w, mut saved.slice_mut(i * n, (i + 1) * n), mut y.slice_mut(i * n, (i + 1) * n))
+                    saved[node.rows * n + i] = r
+                }
+            },
+            .CausalSoftmax => {
+                for i in 0..node.rows {
+                    let _ = clotgpt.kernels.softmax(a[i * n..i * n + i + 1], mut y.slice_mut(i * n, i * n + i + 1))
+                }
+            },
+            .Dropout(share) => {
+                if training {
+                    let kept = 1.0 / (1.0 - share)
+                    for i in 0..y.len() {
+                        saved[i] = if t.rng.unit_f32() < share { 0.0 } else { kept }
+                        y[i] = a[i] * saved[i]
+                    }
+                } else {
+                    let _ = std.slice.copy_from(mut y, a)
+                }
+            },
+            .Block { row, col } => {
+                let wide = g.cols(node.args[0])
+                for i in 0..node.rows {
+                    let from = (row + i) * wide + col
+                    let _ = std.slice.copy_from(mut y.slice_mut(i * n, (i + 1) * n), a[from..from + n])
+                }
+            },
+            .Tile(across) => {
+                for p in 0..node.args.len() {
+                    let part = value(params, t.vals, node.args[p])
+                    let c = n / across
+                    let r = part.len() / c
+                    for i in 0..r {
+                        let to = (p / across * r + i) * n + p % across * c
+                        let _ = std.slice.copy_from(mut y.slice_mut(to, to + c), part[i * c..(i + 1) * c])
+                    }
+                }
+            },
+            .CrossEntropy => {
+                let wide = g.cols(node.args[0])
+                let total: f64 = 0.0
+                for i in 0..t.targets.len() {
+                    let row = a[i * wide..(i + 1) * wide]
+                    let log_sum = clotgpt.kernels.softmax(row, mut saved.slice_mut(i * wide, (i + 1) * wide))
+                    total += (log_sum - row[t.targets[i]]).to_f64()
+                }
+                y[0] = (total / t.targets.len().to_f64()).to_f32()
+            },
+        }
+        t.vals[id] = move y
+        t.saved[id] = move saved
+    }
+}
+
+/// Fills `t.grads` with `seed * dL/d(node)` for every node, after a [[forward]] with `training` set.
+pub fn backward(g: Graph, params: [Param], mut t: Tape, seed: f32) {
+    for d in mut t.grads { std.slice.fill(mut d, 0.0) }
+    let last = g.nodes.len() - 1
+    t.grads[last][0] = seed
+    for back in 0..g.nodes.len() - g.params {
+        let id = last - back
+        let node: view Node = g.nodes[id]
+        let dy = std.mem.take(mut t.grads[id])
+        vjp(g, params, mut t, node, id, dy)
+        t.grads[id] = move dy
+    }
+}
+
+/// Adds `dy * d(node)/d(input)` to the gradient of each of the node's inputs.
+priv fn vjp(g: Graph, params: [Param], mut t: Tape, node: Node, id: u64, dy: [f32]) {
+    let x = node.args[0]
+    let m = node.rows
+    let n = node.cols
+    match node.op {
+        .Param => {},
+        .Embed(ids) => {
+            for i in 0..m {
+                let to = row_id(ids, t.tokens, g.context, i) * n
+                clotgpt.kernels.add_to(mut t.grads[x].slice_mut(to, to + n), dy[i * n..(i + 1) * n])
+            }
+        },
+        // Y = A B: dA = dY B', dB = A' dY.
+        .MatMul => {
+            let b = node.args[1]
+            let k = g.cols(x)
+            clotgpt.kernels.gemm(m, k, n, dy, clotgpt.kernels.plain(n), value(params, t.vals, b), clotgpt.kernels.flipped(n), mut t.grads[x], mut t.scratch)
+            clotgpt.kernels.gemm(k, n, m, value(params, t.vals, x), clotgpt.kernels.flipped(k), dy, clotgpt.kernels.plain(n), mut t.grads[b], mut t.scratch)
+        },
+        // Y = A B': dA = dY B, dB = dY' A.
+        .MatMulT => {
+            let b = node.args[1]
+            let k = g.cols(x)
+            clotgpt.kernels.gemm(m, k, n, dy, clotgpt.kernels.plain(n), value(params, t.vals, b), clotgpt.kernels.plain(k), mut t.grads[x], mut t.scratch)
+            clotgpt.kernels.gemm(n, k, m, dy, clotgpt.kernels.flipped(n), value(params, t.vals, x), clotgpt.kernels.plain(k), mut t.grads[b], mut t.scratch)
+        },
+        .Add => {
+            clotgpt.kernels.add_to(mut t.grads[x], dy)
+            clotgpt.kernels.add_to(mut t.grads[node.args[1]], dy)
+        },
+        .Scale(s) => clotgpt.kernels.add_scaled(mut t.grads[x], dy, s),
+        // `saved` is the slope for Gelu, and the mask for Dropout.
+        .Gelu => clotgpt.kernels.add_product(mut t.grads[x], dy, t.saved[id]),
+        .Dropout(_) => clotgpt.kernels.add_product(mut t.grads[x], dy, t.saved[id]),
+        // `saved` is the normalised rows, then each row's 1 / sqrt(variance + eps).
+        .LayerNorm => {
+            let gain = node.args[1]
+            for i in 0..m {
+                let z = t.saved[id].view_of()[i * n..(i + 1) * n]
+                let row = dy[i * n..(i + 1) * n]
+                clotgpt.kernels.layer_norm_vjp(row, value(params, t.vals, gain), z, t.saved[id][m * n + i], mut t.grads[x].slice_mut(i * n, (i + 1) * n))
+                clotgpt.kernels.add_product(mut t.grads[gain], row, z)
+            }
+        },
+        // The Jacobian of y = softmax(x) is diag(y) - y y', so dx = y * (dy - dot(y, dy)).
+        .CausalSoftmax => {
+            for i in 0..m {
+                let y = t.vals[id].view_of()[i * n..i * n + i + 1]
+                let row = dy[i * n..i * n + i + 1]
+                let mean = clotgpt.kernels.dot(y, row)
+                clotgpt.kernels.add_product(mut t.grads[x].slice_mut(i * n, i * n + i + 1), y, row)
+                clotgpt.kernels.add_scaled(mut t.grads[x].slice_mut(i * n, i * n + i + 1), y, -mean)
+            }
+        },
+        .Block { row, col } => {
+            let wide = g.cols(x)
+            for i in 0..m {
+                let to = (row + i) * wide + col
+                clotgpt.kernels.add_to(mut t.grads[x].slice_mut(to, to + n), dy[i * n..(i + 1) * n])
+            }
+        },
+        .Tile(across) => {
+            let c = n / across
+            let r = m / (node.args.len() / across)
+            for p in 0..node.args.len() {
+                for i in 0..r {
+                    let from = (p / across * r + i) * n + p % across * c
+                    clotgpt.kernels.add_to(mut t.grads[node.args[p]].slice_mut(i * c, (i + 1) * c), dy[from..from + c])
+                }
+            }
+        },
+        // `saved` is softmax(logits), and dL/d(logits) = (softmax(logits) - onehot(target)) / rows.
+        .CrossEntropy => {
+            let wide = g.cols(x)
+            let s = dy[0] / t.targets.len().to_f32()
+            clotgpt.kernels.add_scaled(mut t.grads[x], t.saved[id], s)
+            for i in 0..t.targets.len() { t.grads[x][i * wide + t.targets[i]] -= s }
+        },
+    }
+}
+
+/// The table row that output row `i` of an [[Op.Embed]] copies.
+priv fn row_id(ids: Ids, tokens: [u64], context: u64, i: u64) -> u64 {
+    match ids {
+        .Tokens => tokens[i],
+        .Positions => i % context,
+    }
+}

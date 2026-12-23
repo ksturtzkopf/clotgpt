@@ -1,0 +1,38 @@
+namespace clotgpt.trainer
+
+const TINY: clotgpt.model.Config = clotgpt.model.Config { n_layer: 1, n_head: 2, n_embd: 16, block_size: 8, vocab_size: 4 }
+const ADAM: Adam = Adam { beta1: 0.9, beta2: 0.99, weight_decay: 0.0, grad_clip: 1.0 }
+
+test "the schedule warms up, peaks and decays to the minimum" {
+    let s = Schedule { learning_rate: 1.0, min_lr: 0.1, warmup_iters: 9, lr_decay_iters: 109 }
+    assert (s.at(0) - 0.1).abs() < 0.00001
+    assert (s.at(9) - 1.0).abs() < 0.00001
+    assert (s.at(59) - 0.55).abs() < 0.00001
+    assert s.at(109) == 0.1 && s.at(5000) == 0.1
+}
+
+test "training learns a repeating pattern" {
+    let ids: Vec<u8> = [(i % 4).to_u8() for i in 0u64..200]
+    provide { std.tasks.PoolTasks } {
+        let t = Trainer.new(TINY, clotgpt.model.init(TINY, 1), 4, 2, 0.0, 1)
+        let rng = std.rand.seeded(1)
+        let first = t.step(ids, mut rng, ADAM, 0.01)
+        for _ in 0..120 { let _ = t.step(ids, mut rng, ADAM, 0.01) }
+        assert first > 1.2
+        assert t.evaluate(ids, mut rng, 4) < 0.05
+    }
+}
+
+test "splitting a batch over more tapes leaves its gradient the same" {
+    let ids: Vec<u8> = [(i * i % 4).to_u8() for i in 0u64..200]
+    provide { std.tasks.PoolTasks } {
+        let one = Trainer.new(TINY, clotgpt.model.init(TINY, 1), 4, 4, 0.0, 1)
+        let four = Trainer.new(TINY, clotgpt.model.init(TINY, 1), 4, 1, 0.0, 1)
+        let a = std.rand.seeded(1)
+        let b = std.rand.seeded(1)
+        assert (one.gradient(ids, mut a) - four.gradient(ids, mut b)).abs() < 0.00001
+        for p in 0..one.params.len() {
+            for i in 0..one.params[p].g.len() { assert (one.params[p].g[i] - four.params[p].g[i]).abs() < 0.00001 }
+        }
+    }
+}

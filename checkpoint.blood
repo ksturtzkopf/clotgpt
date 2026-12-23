@@ -1,0 +1,49 @@
+/// A trained model on disk: a magic word, the shape, the vocabulary, then every weight as a
+/// little-endian `f32`. The optimizer's state is not kept.
+namespace clotgpt.checkpoint
+
+const MAGIC: [u8; 8] = b"CLOTGPT1"
+
+/// The file is not a checkpoint, or is cut short.
+@derive(Show)
+pub struct Bad { why: str }
+
+pub struct Model {
+    pub config: clotgpt.model.Config
+    pub vocab: Vec<u8>
+    pub params: Vec<clotgpt.graph.Param>
+}
+
+pub fn encode(c: clotgpt.model.Config, vocab: [u8], params: [clotgpt.graph.Param]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + vocab.len() + clotgpt.model.count(params) * 4)
+    out.push_bytes(MAGIC)
+    for x in [c.n_layer, c.n_head, c.n_embd, c.block_size, c.vocab_size] { out.push_u64_le(x) }
+    out.push_bytes(vocab)
+    for p in params {
+        for x in p.w { out.push_u32_le(x.to_bits()) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode(bytes: [u8]) -> Model fails { Bad } {
+    let r = std.bytes.Reader.new(bytes)
+    let magic = r.take(8) ?? fail Bad { why: "it is too short" }
+    if magic != MAGIC { fail Bad { why: "it does not start with CLOTGPT1" } }
+    let shape: Vec<u64> = []
+    for _ in 0..5 { shape.push(r.u64_le() ?? fail Bad { why: "it is too short" }) }
+    let config = clotgpt.model.Config { n_layer: shape[0], n_head: shape[1], n_embd: shape[2], block_size: shape[3], vocab_size: shape[4] }
+    // Bounds first, so a damaged file cannot ask for a huge model.
+    for x in shape {
+        if x == 0 || x > 65536 { fail Bad { why: "its shape makes no sense" } }
+    }
+    if config.n_embd % config.n_head != 0 || config.vocab_size > 256 { fail Bad { why: "its shape makes no sense" } }
+    let vocab = std.slice.to_vec(r.take(config.vocab_size) ?? fail Bad { why: "it is too short" })
+    let d = config.n_embd
+    let weights = (config.vocab_size + config.block_size + 1) * d + config.n_layer * (12 * d * d + 2 * d)
+    if r.remaining() != weights * 4 { fail Bad { why: "its size does not match its shape" } }
+    let params = clotgpt.model.init(config, 0)
+    for p in mut params {
+        for x in mut p.w { x = std.f32.from_bits(r.u32_le() ?? 0) }
+    }
+    Model { config, vocab, params }
+}

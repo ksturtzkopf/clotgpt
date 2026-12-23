@@ -1,0 +1,40 @@
+/// Text generation, one token at a time.
+namespace clotgpt.sampler
+
+pub struct Sampler {
+    model: clotgpt.checkpoint.Model
+    graph: clotgpt.graph.Graph
+    tape: clotgpt.graph.Tape
+    history: Vec<u8>
+    rng: std.rand.Rng
+}
+
+pub fn Sampler.new(move model: clotgpt.checkpoint.Model, prompt: [u8], seed: u64) -> Sampler {
+    let graph = clotgpt.model.build(model.config, model.params, 1, 0.0)
+    let tape = clotgpt.graph.Tape.new(graph, model.config.block_size, seed)
+    let history = clotgpt.data.encode(model.vocab, prompt)
+    Sampler { model, graph, tape, history, rng: std.rand.seeded(seed) }
+}
+
+/// Draws the next byte from the model's distribution and adds it to the history.
+pub fn Sampler.next(mut s: Sampler, temperature: f32) -> u8 requires temperature > 0.0 {
+    let block = s.model.config.block_size
+    let used = std.num.min(s.history.len(), block)
+    let from = s.history.len() - used
+    // Attention is causal, so whatever fills the rows after the last token cannot affect it.
+    for i in 0..used { s.tape.tokens[i] = s.history[from + i].to_u64() }
+    clotgpt.graph.forward(s.graph, s.model.params, mut s.tape, false)
+    let logits_node = s.graph.nodes[s.graph.nodes.len() - 1].args[0]
+    let n = s.model.config.vocab_size
+    let logits = [x / temperature for x in s.tape.vals[logits_node].view_of()[(used - 1) * n..used * n]]
+    let odds = clotgpt.graph.zeros(n)
+    let _ = clotgpt.kernels.softmax(logits, mut odds)
+    let left = s.rng.unit_f32()
+    let pick: u64 = 0
+    while pick + 1 < n && left >= odds[pick] {
+        left -= odds[pick]
+        pick += 1
+    }
+    s.history.push(pick.to_u8())
+    s.model.vocab[pick]
+}

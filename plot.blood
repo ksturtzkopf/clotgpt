@@ -1,0 +1,284 @@
+/// Plots of a finished run, drawn as SVG text: its loss curves, what its attention heads look at, and
+/// how surprised it is by each character of a line.
+namespace clotgpt.plot
+
+/// A log is not the CSV that `clotgpt train` writes, or a line cannot be shown to the model.
+@derive(Show)
+pub struct Unusable { why: str }
+
+const WIDTH: f64 = 728.0
+const STYLE: str = r#"<style>
+.plot{--paper:#fff;--ink:#191919;--quiet:#666;--grid:#e6e6e6;--one:#257de0;--two:#f47230;--three:#00b894;font-family:system-ui,sans-serif}
+@media (prefers-color-scheme:dark){.plot{--paper:#191919;--ink:#efefef;--quiet:#9c9c9c;--grid:#333;--one:#338ced;--two:#e76624;--three:#00a888}}
+.plot text{font-size:11px;fill:var(--quiet)}
+.plot .title{font-size:14px;font-weight:600;fill:var(--ink)}
+.plot .value{font-weight:600;fill:var(--ink)}
+.plot .mono{font-family:ui-monospace,monospace}
+.plot .small{font-size:8.5px}
+.plot .grid{stroke:var(--grid)}
+.plot .line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+</style>
+"#
+
+priv fn open(height: f64, title: str, subtitle: str) -> str {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"plot\" viewBox=\"-16 -14 ${n(WIDTH + 32.0)} ${n(height + 24.0)}\" role=\"img\">\n"
+    s.push("<title>${safe(title)}</title>\n")
+    s.push(STYLE)
+    s.push("<rect x=\"-16\" y=\"-14\" width=\"100%\" height=\"100%\" fill=\"var(--paper)\"/>\n")
+    s.push(text(0.0, 14.0, "title", "start", title))
+    s.push(text(0.0, 32.0, "", "start", subtitle))
+    s
+}
+
+priv fn n(x: f64) -> str { std.text.fmt_f64_fixed(x, 1) }
+
+priv fn safe(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+priv fn text(x: f64, y: f64, class: str, anchor: str, words: str) -> str {
+    "<text x=\"${n(x)}\" y=\"${n(y)}\" class=\"$class\" text-anchor=\"$anchor\">${safe(words)}</text>\n"
+}
+
+priv fn rule(x1: f64, y1: f64, x2: f64, y2: f64, look: str) -> str {
+    "<line x1=\"${n(x1)}\" y1=\"${n(y1)}\" x2=\"${n(x2)}\" y2=\"${n(y2)}\" $look/>\n"
+}
+
+/// Where data values land on the page.
+@derive(Copy)
+pub struct Axes {
+    left: f64
+    right: f64
+    top: f64
+    bottom: f64
+    x_max: f64
+    y_min: f64
+    y_max: f64
+}
+
+pub fn Axes.x(a: Axes, v: f64) -> f64 { a.left + (a.right - a.left) * v / a.x_max }
+pub fn Axes.y(a: Axes, v: f64) -> f64 { a.bottom - (a.bottom - a.top) * (v - a.y_min) / (a.y_max - a.y_min) }
+
+/// Gridlines and labels every `step` up the side, and `parts + 1` labels along the bottom.
+pub fn Axes.frame(a: Axes, step: f64, decimals: u64, parts: u64) -> str {
+    let s = ""
+    let tick = a.y_min
+    while tick <= a.y_max + step / 100.0 {
+        s.push(rule(a.left, a.y(tick), a.right, a.y(tick), "class=\"grid\""))
+        s.push(text(a.left - 7.0, a.y(tick) + 4.0, "", "end", std.text.fmt_f64_fixed(tick, decimals)))
+        tick += step
+    }
+    for i in 0..=parts {
+        let at = (a.x_max * i.to_f64() / parts.to_f64()).round()
+        s.push(text(a.x(at), a.bottom + 17.0, "", "middle", commas(at.to_u64())))
+    }
+    s
+}
+
+/// Labels for two lines at the right-hand end, pushed apart when the lines end close together.
+pub fn Axes.ends(a: Axes, v1: f64, name1: str, v2: f64, name2: str) -> str {
+    let y1 = a.y(v1)
+    let y2 = a.y(v2)
+    let push = std.f64.max(0.0, 14.0 - (y1 - y2).abs()) / 2.0
+    let down: f64 = if y1 >= y2 { push } else { -push }
+    let s = text(a.right + 9.0, y1 + down + 4.0, "value", "start", "${std.text.fmt_f64_fixed(v1, 2)} $name1")
+    s.push(text(a.right + 9.0, y2 - down + 4.0, "value", "start", "${std.text.fmt_f64_fixed(v2, 2)} $name2"))
+    s
+}
+
+/// `12345` as `12,345`.
+pub fn commas(x: u64) -> str {
+    if x < 1000 { return "$x" }
+    let low = x % 1000
+    let zeros = if low < 10 { "00" } else if low < 100 { "0" } else { "" }
+    "${commas(x / 1000)},$zeros$low"
+}
+
+/// A key: each name beside a stroke that looks like its line.
+priv fn key(y: f64, entries: [(str, str, f64)]) -> str {
+    let s = ""
+    let x: f64 = 0.0
+    for (name, look, wide) in entries {
+        s.push(rule(x, y - 4.0, x + 16.0, y - 4.0, look))
+        s.push(text(x + 22.0, y, "", "start", name))
+        x += wide
+    }
+    s
+}
+
+/// A line through column `y` against column 0.
+pub fn Axes.path(a: Axes, rows: [Vec<f64>], y: u64, look: str) -> str {
+    let d = ""
+    for r in rows {
+        d.push(if d.is_empty() { "M" } else { "L" })
+        d.push("${n(a.x(r[0]))} ${n(a.y(r[y]))}")
+    }
+    "<path d=\"$d\" $look/>\n"
+}
+
+/// The numbers under a CSV header, each row `width` long.
+fn parse(csv: str, width: u64) -> Vec<Vec<f64>> fails { Unusable } {
+    let rows: Vec<Vec<f64>> = []
+    for line in csv.trim().lines().view_of()[1..] {
+        let row: Vec<f64> = []
+        for cell in line.split(",") {
+            row.push(std.num.parse_f64(cell) ?? fail Unusable { why: "a log holds something that is not a number" })
+        }
+        if row.len() != width { fail Unusable { why: "a log has the wrong number of columns" } }
+        rows.push(row)
+    }
+    if rows.is_empty() { fail Unusable { why: "a log is empty" } }
+    rows
+}
+
+/// The loss of every batch, and the training and validation losses measured along the way.
+pub fn loss(batches_csv: str, evals_csv: str) -> str fails { Unusable } {
+    let batches = parse(batches_csv, 2)?
+    let evals = parse(evals_csv, 3)?
+    let last: view Vec<f64> = evals[evals.len() - 1]
+    let low = last[1]
+    let high = evals[0][2]
+    for r in batches {
+        low = std.f64.min(low, r[1])
+        high = std.f64.max(high, r[1])
+    }
+    let a = Axes {
+        left: 28.0, right: WIDTH - 104.0, top: 74.0, bottom: 362.0, x_max: std.f64.max(last[0], 1.0),
+        y_min: (low * 2.0).floor() / 2.0, y_max: (high * 2.0).ceil() / 2.0,
+    }
+    let s = open(400.0, "Loss while training", "Mean cross-entropy per character, in nats. Lower is better.")
+    s.push(key(56.0, [
+        ("Training", "stroke=\"var(--one)\" stroke-width=\"2\"", 90.0),
+        ("Validation", "stroke=\"var(--two)\" stroke-width=\"2\"", 98.0),
+        ("Each training batch", "stroke=\"var(--one)\" stroke-width=\"1.5\" opacity=\".4\"", 0.0),
+    ]))
+    s.push(a.frame(0.5, 1, 4))
+    s.push(text((a.left + a.right) / 2.0, a.bottom + 34.0, "", "middle", "Training step"))
+    s.push(a.path(batches, 1, "fill=\"none\" stroke=\"var(--one)\" opacity=\".4\""))
+    for (column, color) in [(1u64, "var(--one)"), (2, "var(--two)")] {
+        s.push(a.path(evals, column, "class=\"line\" stroke=\"$color\""))
+        for r in evals {
+            s.push("<circle cx=\"${n(a.x(r[0]))}\" cy=\"${n(a.y(r[column]))}\" r=\"4\" fill=\"$color\" stroke=\"var(--paper)\" stroke-width=\"2\"/>\n")
+        }
+    }
+    s.push(a.ends(last[1], "training", last[2], "validation"))
+    s.push("</svg>\n")
+    s
+}
+
+/// The model's reading of one line, which it sees after a line break.
+pub struct Reading {
+    line: Vec<u8>
+    config: clotgpt.model.Config
+    /// Each layer's heads in order, as `block_size x block_size` weights.
+    attention: Vec<Vec<f32>>
+    /// `-log2` of the probability the model gave each character of the line.
+    bits: Vec<f64>
+}
+
+pub fn read(m: clotgpt.checkpoint.Model, line: str) -> Reading fails { Unusable } {
+    let bytes = std.bytes.of_str(line)
+    if bytes.is_empty() || bytes.len() > std.num.min(m.config.block_size, 64) {
+        fail Unusable { why: "the line must have from 1 to 64 characters, and fit the model's context" }
+    }
+    for b in bytes {
+        if !m.vocab.contains(b) { fail Unusable { why: "the line has a character the model has never seen" } }
+    }
+    let ids = clotgpt.data.encode(m.vocab, "\n$line")
+    let g = clotgpt.model.build(m.config, m.params, 1, 0.0)
+    let tape = clotgpt.graph.Tape.new(g, m.config.block_size, 0)
+    for i in 0..bytes.len() { tape.tokens[i] = ids[i].to_u64() }
+    clotgpt.graph.forward(g, m.params, mut tape, false)
+
+    let attention: Vec<Vec<f32>> = []
+    for id in 0..g.nodes.len() {
+        if g.nodes[id].op is .CausalSoftmax { attention.push(tape.vals[id].clone()) }
+    }
+    let v = m.config.vocab_size
+    let logits = g.nodes[g.nodes.len() - 1].args[0]
+    let odds = clotgpt.graph.zeros(v)
+    let bits: Vec<f64> = []
+    for i in 0..bytes.len() {
+        let _ = clotgpt.kernels.softmax(tape.vals[logits].view_of()[i * v..(i + 1) * v], mut odds)
+        bits.push(-std.f64.log2(odds[ids[i + 1].to_u64()].to_f64()))
+    }
+    Reading { line: bytes, config: m.config, attention, bits }
+}
+
+/// A character as it is shown on an axis.
+priv fn glyph(b: u8) -> str {
+    if b == '\n' { "↵" } else if b == ' ' { "·" } else { std.text.from_utf8_lossy([b]) }
+}
+
+/// One grid per attention head over the start of the line: a row is the character being read, and
+/// the stronger a square, the more that row's character takes from the column's.
+pub fn attention(r: Reading) -> str {
+    let shown = std.num.min(r.line.len(), 20)
+    let seen: Vec<u8> = [if i == 0 { '\n' } else { r.line[i - 1] } for i in 0..shown]
+    let across = r.config.n_head.to_f64()
+    let gap: f64 = 18.0
+    let left: f64 = 14.0
+    let size = (WIDTH - left - gap * (across - 1.0)) / across
+    let cell = size / shown.to_f64()
+    let height = 48.0 + r.config.n_layer.to_f64() * (size + 38.0)
+    let s = open(height, "What each attention head looks at",
+        "Each row is a character being read. The stronger a square, the more it draws on that column's character.")
+    for h in 0..r.attention.len() {
+        let layer = h / r.config.n_head
+        let head = h % r.config.n_head
+        let x0 = left + head.to_f64() * (size + gap)
+        let y0 = 66.0 + layer.to_f64() * (size + 38.0)
+        s.push(text(x0, y0 - 6.0, "", "start", "Layer ${layer + 1}, head ${head + 1}"))
+        // One path per shade keeps the file small.
+        for shade in 1u64..=20 {
+            let d = ""
+            for i in 0..shown {
+                for j in 0..=i {
+                    let weight = r.attention[h][i * r.config.block_size + j].to_f64()
+                    if (weight * 20.0).round().to_u64() == shade {
+                        d.push("M${n(x0 + j.to_f64() * cell)} ${n(y0 + i.to_f64() * cell)}h${n(cell - 0.5)}v${n(cell - 0.5)}h-${n(cell - 0.5)}z")
+                    }
+                }
+            }
+            if !d.is_empty() { s.push("<path d=\"$d\" fill=\"var(--one)\" fill-opacity=\"${std.text.fmt_f64_fixed(shade.to_f64() / 20.0, 2)}\"/>\n") }
+        }
+        s.push("<path d=\"M${n(x0)} ${n(y0)}V${n(y0 + size)}H${n(x0 + size)}\" fill=\"none\" class=\"grid\"/>\n")
+        for i in 0..shown {
+            let mid = (i.to_f64() + 0.5) * cell
+            if head == 0 { s.push(text(x0 - 7.0, y0 + mid + 3.0, "mono small", "middle", glyph(seen[i]))) }
+            s.push(text(x0 + mid, y0 + size + 11.0, "mono small", "middle", glyph(seen[i])))
+        }
+    }
+    s.push("</svg>\n")
+    s
+}
+
+/// A column per character: the bits of information it carried for the model.
+pub fn surprise(r: Reading) -> str {
+    let count = r.bits.len().to_f64()
+    let blind = std.f64.log2(r.config.vocab_size.to_f64())
+    let high = blind
+    let total: f64 = 0.0
+    for b in r.bits {
+        high = std.f64.max(high, b)
+        total += b
+    }
+    let a = Axes { left: 24.0, right: WIDTH, top: 52.0, bottom: 262.0, x_max: count, y_min: 0.0, y_max: (high / 2.0).ceil() * 2.0 }
+    let s = open(290.0, "How surprising each character is",
+        "Bits per character: ${n(total / count)} on average, against ${n(blind)} for guessing at random (dashed). Short means the model saw it coming.")
+    for tick in 0..=(a.y_max / 2.0).to_u64() {
+        let y = a.y(tick.to_f64() * 2.0)
+        s.push(rule(a.left, y, a.right, y, "class=\"grid\""))
+        s.push(text(a.left - 7.0, y + 4.0, "", "end", "${tick * 2}"))
+    }
+    let slot = (a.right - a.left) / count
+    let wide = std.f64.min(24.0, slot - 2.0)
+    for i in 0..r.bits.len() {
+        let x = a.x(i.to_f64() + 0.5)
+        let y = a.y(r.bits[i])
+        let round = std.f64.min(4.0, a.bottom - y)
+        s.push("<path d=\"M${n(x - wide / 2.0)} ${n(a.bottom)}V${n(y + round)}q0 -${n(round)} ${n(round)} -${n(round)}H${n(x + wide / 2.0 - round)}q${n(round)} 0 ${n(round)} ${n(round)}V${n(a.bottom)}z\" fill=\"var(--one)\"/>\n")
+        s.push(text(x, a.bottom + 16.0, "mono", "middle", glyph(r.line[i])))
+    }
+    s.push(rule(a.left, a.y(blind), a.right, a.y(blind), "stroke=\"var(--quiet)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\""))
+    s.push("</svg>\n")
+    s
+}

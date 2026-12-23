@@ -1,0 +1,105 @@
+/// Data-parallel training: each worker differentiates its share of the batch on its own tape, then
+/// the gradients are summed, clipped and handed to AdamW.
+namespace clotgpt.trainer
+
+@derive(Copy)
+pub struct Schedule {
+    pub learning_rate: f32
+    pub min_lr: f32
+    pub warmup_iters: u64
+    pub lr_decay_iters: u64
+}
+
+/// Linear warmup, then a cosine from `learning_rate` down to `min_lr`.
+pub fn Schedule.at(s: Schedule, iter: u64) -> f32 {
+    if iter < s.warmup_iters { return s.learning_rate * (iter + 1).to_f32() / (s.warmup_iters + 1).to_f32() }
+    if iter >= s.lr_decay_iters { return s.min_lr }
+    let done = (iter - s.warmup_iters).to_f64() / (s.lr_decay_iters - s.warmup_iters).to_f64()
+    let share = (0.5 * (1.0 + std.f64.cos(std.f64.PI * done))).to_f32()
+    s.min_lr + share * (s.learning_rate - s.min_lr)
+}
+
+@derive(Copy)
+pub struct Adam {
+    pub beta1: f32
+    pub beta2: f32
+    pub weight_decay: f32
+    pub grad_clip: f32
+}
+
+pub struct Trainer {
+    pub block_size: u64
+    pub params: Vec<clotgpt.graph.Param>
+    graph: clotgpt.graph.Graph
+    tapes: Vec<clotgpt.graph.Tape>
+    /// Updates made so far.
+    steps: u64
+}
+
+/// `batch` sequences per step, `share` of them on each tape.
+pub fn Trainer.new(c: clotgpt.model.Config, move params: Vec<clotgpt.graph.Param>, batch: u64, share: u64, dropout: f32, seed: u64) -> Trainer {
+    assert share > 0 && batch % share == 0
+    let graph = clotgpt.model.build(c, params, share, dropout)
+    let tapes = [clotgpt.graph.Tape.new(graph, share * c.block_size, seed + i) for i in 0..batch / share]
+    Trainer { block_size: c.block_size, params, graph, tapes, steps: 0 }
+}
+
+/// Draws a batch from `ids` and evaluates it on every tape. Answers the mean loss.
+priv fn Trainer.run(mut t: Trainer, ids: [u8], mut rng: std.rand.Rng, training: bool) -> f32 needs { std.tasks.Tasks } {
+    for tape in mut t.tapes { clotgpt.data.fill(ids, t.block_size, mut rng, mut tape) }
+    let graph: view clotgpt.graph.Graph = t.graph
+    let params = t.params.view_of()
+    // Every tape holds the same number of rows, so the batch mean is the mean of the tape means.
+    let seed = 1.0 / t.tapes.len().to_f32()
+    std.tasks.par_for_chunks_mut(mut t.tapes, 1) { _, mut chunk =>
+        clotgpt.graph.forward(graph, params, mut chunk[0], training)
+        if training { clotgpt.graph.backward(graph, params, mut chunk[0], seed) }
+    }
+    let total: f32 = 0.0
+    for tape in t.tapes { total += tape.loss() }
+    total * seed
+}
+
+/// Computes the loss of one batch and its gradient, summed over the tapes into each `Param.g`.
+pub fn Trainer.gradient(mut t: Trainer, ids: [u8], mut rng: std.rand.Rng) -> f32 needs { std.tasks.Tasks } {
+    let loss = t.run(ids, mut rng, true)
+    let tapes = t.tapes.view_of()
+    std.tasks.par_for_chunks_mut(mut t.params, 1) { i, mut chunk =>
+        std.slice.fill(mut chunk[0].g, 0.0)
+        for tape in tapes { clotgpt.kernels.add_to(mut chunk[0].g, tape.grads[i]) }
+    }
+    loss
+}
+
+/// One training step. Answers the batch's loss before the update.
+pub fn Trainer.step(mut t: Trainer, ids: [u8], mut rng: std.rand.Rng, a: Adam, lr: f32) -> f32 needs { std.tasks.Tasks } {
+    let loss = t.gradient(ids, mut rng)
+    let norm: f64 = 0.0
+    for p in t.params { norm += clotgpt.kernels.dot(p.g, p.g).to_f64() }
+    t.steps += 1
+    let n = t.steps.to_f64()
+    let h = clotgpt.kernels.AdamW {
+        beta1: a.beta1, beta2: a.beta2, eps: 0.00000001, keep: 1.0,
+        step: lr / (1.0 - std.f64.pow(a.beta1.to_f64(), n)).to_f32(),
+        root: 1.0 / (1.0 - std.f64.pow(a.beta2.to_f64(), n)).sqrt().to_f32(),
+        clip: std.f32.min(1.0, a.grad_clip / (norm.sqrt().to_f32() + 0.000001)),
+    }
+    let decayed = 1.0 - lr * a.weight_decay
+    std.tasks.par_for_chunks_mut(mut t.params, 1) { _, mut chunk =>
+        // Matrices decay; layer-norm gains do not.
+        let keep: f32 = if chunk[0].rows > 1 { decayed } else { 1.0 }
+        update(mut chunk[0], clotgpt.kernels.AdamW { keep, ..h })
+    }
+    loss
+}
+
+priv fn update(mut p: clotgpt.graph.Param, h: clotgpt.kernels.AdamW) {
+    clotgpt.kernels.adamw(h, mut p.w, p.g, mut p.m, mut p.v)
+}
+
+/// The mean loss over `iters` batches with dropout off.
+pub fn Trainer.evaluate(mut t: Trainer, ids: [u8], mut rng: std.rand.Rng, iters: u64) -> f32 needs { std.tasks.Tasks } {
+    let total: f64 = 0.0
+    for _ in 0..iters { total += t.run(ids, mut rng, false).to_f64() }
+    (total / iters.to_f64()).to_f32()
+}

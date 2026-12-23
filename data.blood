@@ -1,0 +1,39 @@
+/// Character-level text: every distinct byte is a token, numbered in byte order.
+namespace clotgpt.data
+
+pub struct Corpus {
+    pub vocab: Vec<u8>
+    pub train: Vec<u8>
+    pub val: Vec<u8>
+}
+
+/// Splits `text` 90/10 into train and validation tokens, as nanoGPT's `prepare.py` does.
+pub fn Corpus.new(text: [u8]) -> Corpus {
+    let seen: [bool; 256] = [false; 256]
+    for b in text { seen[b.to_u64()] = true }
+    let vocab: Vec<u8> = []
+    for b in 0u64..256 {
+        if seen[b] { vocab.push(b.to_u8()) }
+    }
+    let ids = encode(vocab, text)
+    let cut = text.len() * 9 / 10
+    Corpus { vocab, train: ids.slice(0, cut), val: ids.slice(cut, ids.len()) }
+}
+
+/// The token of each byte. A byte the vocabulary lacks becomes token 0.
+pub fn encode(vocab: [u8], text: [u8]) -> Vec<u8> {
+    let ids: [u8; 256] = [0; 256]
+    for i in 0..vocab.len() { ids[vocab[i].to_u64()] = i.to_u8() }
+    [ids[b.to_u64()] for b in text]
+}
+
+/// Loads `tape` with random windows of `block` tokens, and as targets the token after each.
+pub fn fill(ids: [u8], block: u64, mut rng: std.rand.Rng, mut tape: clotgpt.graph.Tape) {
+    for s in 0..tape.tokens.len() / block {
+        let from = rng.below(ids.len() - block)
+        for i in 0..block {
+            tape.tokens[s * block + i] = ids[from + i].to_u64()
+            tape.targets[s * block + i] = ids[from + i + 1].to_u64()
+        }
+    }
+}

@@ -1,0 +1,104 @@
+/// GPT as in nanoGPT's `model.py` with `bias=False`: pre-norm blocks of causal self-attention and a
+/// GELU MLP, learned positions, and one matrix shared by the token embedding and the output head.
+namespace clotgpt.model
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub n_layer: u64
+    pub n_head: u64
+    pub n_embd: u64
+    pub block_size: u64
+    pub vocab_size: u64
+}
+
+// Where each matrix sits in the list `init` returns.
+const WTE: u64 = 0
+const WPE: u64 = 1
+const FIRST_BLOCK: u64 = 2
+const PER_BLOCK: u64 = 6
+
+/// Fresh weights: N(0, 0.02), layer-norm gains of 1, and residual projections scaled down by
+/// `sqrt(2 * n_layer)`.
+pub fn init(c: Config, seed: u64) -> Vec<clotgpt.graph.Param> {
+    assert c.n_embd % c.n_head == 0
+    let rng = std.rand.seeded(seed)
+    let d = c.n_embd
+    let small = 0.02 / (2 * c.n_layer).to_f32().sqrt()
+    let ps: Vec<clotgpt.graph.Param> = []
+    ps.push(normal("wte", c.vocab_size, d, 0.02, mut rng))
+    ps.push(normal("wpe", c.block_size, d, 0.02, mut rng))
+    for l in 0..c.n_layer {
+        ps.push(gain("h.$l.ln_1", d))
+        ps.push(normal("h.$l.attn.c_attn", d, 3 * d, 0.02, mut rng))
+        ps.push(normal("h.$l.attn.c_proj", d, d, small, mut rng))
+        ps.push(gain("h.$l.ln_2", d))
+        ps.push(normal("h.$l.mlp.c_fc", d, 4 * d, 0.02, mut rng))
+        ps.push(normal("h.$l.mlp.c_proj", 4 * d, d, small, mut rng))
+    }
+    ps.push(gain("ln_f", d))
+    ps
+}
+
+priv fn normal(name: str, rows: u64, cols: u64, std_dev: f32, mut rng: std.rand.Rng) -> clotgpt.graph.Param {
+    clotgpt.graph.Param.new(name, rows, cols, [rng.normal_f32() * std_dev for _ in 0..rows * cols])
+}
+
+priv fn gain(name: str, cols: u64) -> clotgpt.graph.Param {
+    clotgpt.graph.Param.new(name, 1, cols, Vec.filled<f32>(cols, 1.0))
+}
+
+pub fn count(params: [clotgpt.graph.Param]) -> u64 {
+    let n: u64 = 0
+    for p in params { n += p.w.len() }
+    n
+}
+
+/// The loss of `seqs` sequences of `block_size` tokens, stacked as rows. The last node is the loss,
+/// and its input is the logits.
+pub fn build(c: Config, params: [clotgpt.graph.Param], seqs: u64, dropout: f32) -> clotgpt.graph.Graph {
+    let g = clotgpt.graph.Graph.new(params, c.block_size)
+    let rows = seqs * c.block_size
+    let tokens = g.embed(WTE, .Tokens, rows)
+    let positions = g.embed(WPE, .Positions, rows)
+    let sum = g.add(tokens, positions)
+    let x = g.dropout(sum, dropout)
+    for l in 0..c.n_layer {
+        let p = FIRST_BLOCK + l * PER_BLOCK
+        let n1 = g.layer_norm(x, p)
+        let att = attention(mut g, c, n1, p + 1, p + 2, seqs, dropout)
+        x = g.add(x, att)
+        let n2 = g.layer_norm(x, p + 3)
+        let wide = g.matmul(n2, p + 4)
+        let act = g.gelu(wide)
+        let back = g.matmul(act, p + 5)
+        let mlp = g.dropout(back, dropout)
+        x = g.add(x, mlp)
+    }
+    let last = g.layer_norm(x, FIRST_BLOCK + c.n_layer * PER_BLOCK)
+    let logits = g.matmul_t(last, WTE)
+    let _ = g.cross_entropy(logits)
+    g
+}
+
+/// Multi-head causal self-attention, one head of one sequence at a time.
+priv fn attention(mut g: clotgpt.graph.Graph, c: Config, x: u64, c_attn: u64, c_proj: u64, seqs: u64, dropout: f32) -> u64 {
+    let size = c.n_embd / c.n_head
+    let t = c.block_size
+    let qkv = g.matmul(x, c_attn)
+    let heads: Vec<u64> = []
+    for s in 0..seqs {
+        for h in 0..c.n_head {
+            let q = g.block(qkv, s * t, t, h * size, size)
+            let k = g.block(qkv, s * t, t, c.n_embd + h * size, size)
+            let v = g.block(qkv, s * t, t, 2 * c.n_embd + h * size, size)
+            let dots = g.matmul_t(q, k)
+            let scaled = g.scale(dots, 1.0 / size.to_f32().sqrt())
+            let soft = g.causal_softmax(scaled)
+            let att = g.dropout(soft, dropout)
+            heads.push(g.matmul(att, v))
+        }
+    }
+    let y = g.tile(move heads, c.n_head)
+    let out = g.matmul(y, c_proj)
+    g.dropout(out, dropout)
+}

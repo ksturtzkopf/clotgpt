@@ -1,0 +1,49 @@
+namespace clotgpt.plot
+
+const TINY: clotgpt.model.Config = clotgpt.model.Config { n_layer: 2, n_head: 2, n_embd: 8, block_size: 6, vocab_size: 4 }
+
+priv fn tiny() -> clotgpt.checkpoint.Model {
+    clotgpt.checkpoint.Model { config: TINY, vocab: b"\n<ab", params: clotgpt.model.init(TINY, 5) }
+}
+
+priv fn refused(batches: str, evals: str) -> bool {
+    try {
+        let _ = loss(batches, evals)?
+        false
+    } catch {
+        Unusable { .. } => true,
+    }
+}
+
+test "the loss plot ends its lines at the last evaluation, and a damaged log is refused" {
+    let evals = "iter,train_loss,val_loss\n0,4.2,4.1\n10,1.51,1.76\n"
+    let svg = loss("iter,loss\n0,4.2\n1,3.9\n", evals)?
+    assert svg.contains("1.51 training") && svg.contains("1.76 validation")
+    assert svg.starts_with("<svg ") && svg.ends_with("</svg>\n")
+    assert refused("iter,loss\n", evals)
+    assert refused("iter,loss\n0,cat\n", evals)
+    assert refused("iter,loss\n0,1,2\n", evals)
+}
+
+test "a reading has one map per head whose rows sum to 1, and about log2(vocabulary) bits at first" {
+    let r = read(tiny(), "ab<b")?
+    assert r.attention.len() == 4 && r.bits.len() == 4
+    for map in r.attention {
+        for i in 0..6 { assert (clotgpt.kernels.sum(map.view_of()[i * 6..(i + 1) * 6]) - 1.0).abs() < 0.00001 }
+    }
+    for b in r.bits { assert (b - 2.0).abs() < 0.2 }
+    assert surprise(r).contains("&lt;") && !surprise(r).contains("><<")
+    assert attention(r).contains("Layer 2, head 2")
+}
+
+test "a line the model cannot read is refused" {
+    for line in ["", "abc", "abababab"] {
+        let bad = try {
+            let _ = read(tiny(), line)?
+            false
+        } catch {
+            Unusable { .. } => true,
+        }
+        assert bad
+    }
+}
